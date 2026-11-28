@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""
+Tests for probe.py, against a stand-in server written here with the standard
+library alone.
+
+    python scripts/test_probe.py
+
+The stand-in answers as rnv-color-mcp does when run the Lambda way (stateless,
+JSON responses, auth off, no HF_TOKEN). Each fault test switches on one fault
+the probe exists to catch and requires the probe's failure *by its message*, on
+the probe it belongs to, with the others still passing where the fault touches
+only one: a failure for another reason is not proof (house practices, 3.2).
+
+The expected values here (#d2bc93, the durable_reason text, the status codes)
+are written out by hand, not read from probe.py, so a change to the probe's
+expectations shows up as a failing test (3.2.1a).
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import probe  # noqa: E402
+
+PROBE_NAMES = [
+    "initialize",
+    "tools/list",
+    "two requests, no session id",
+    "convert_color('brand gold')",
+    "save_palette",
+    "GET /mcp",
+    "GET /.well-known/glama.json",
+    "GET /.well-known/oauth-protected-resource/mcp",
+]
+
+
+def _tool(name, required, props):
+    return {
+        "name": name,
+        "description": f"stand-in {name}",
+        "inputSchema": {"type": "object", "properties": {p: {} for p in props},
+                        "required": required},
+    }
+
+
+TOOLS = [
+    _tool("mix_colors", ["colors"], ["colors", "weights", "mode"]),
+    _tool("convert_color", ["color"], ["color", "to"]),
+    _tool("save_palette", ["name", "colors"], ["name", "colors", "notes"]),
+    _tool("list_palettes", [], []),
+    _tool("get_palette", ["name"], ["name"]),
+]
+
+
+class StandIn(BaseHTTPRequestHandler):
+    """rnv-color-mcp as the image should run it; `faults` breaks one thing at a time."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):  # quiet
+        pass
+
+    @property
+    def faults(self):
+        return self.server.faults
+
+    def _send(self, status, body=b"", ctype="application/json", headers=None):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _host_ok(self):
+        self.server.hosts.append(self.headers.get("Host", ""))
+        if "reject_host" in self.faults:
+            host = self.headers.get("Host", "").split(":")[0]
+            if host not in ("localhost", "127.0.0.1"):
+                self._send(421, b"Invalid Host header", "text/plain")
+                return False
+        return True
+
+    def do_GET(self):
+        if not self._host_ok():
+            return
+        if self.path == "/mcp":
+            if "get_mcp_400" in self.faults:
+                self._send(400, b'{"error":"Bad Request: Missing session ID"}')
+            else:
+                self._send(405, b"Method Not Allowed", "text/plain", {"Allow": "POST"})
+        elif self.path == "/.well-known/glama.json":
+            if "no_glama" in self.faults:
+                self._send(404, b"Not Found", "text/plain")
+            else:
+                self._send(200, json.dumps({
+                    "$schema": "https://glama.ai/mcp/schemas/connector.json",
+                    "maintainers": [{"email": "maintainer@example.invalid"}],
+                }).encode())
+        elif self.path == "/.well-known/oauth-protected-resource/mcp" and "oauth_on" in self.faults:
+            self._send(200, json.dumps({"resource": "https://example.invalid/mcp"}).encode())
+        else:
+            self._send(404, b"Not Found", "text/plain")
+
+    def do_POST(self):
+        if not self._host_ok():
+            return
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path != "/mcp":
+            self._send(404, b"Not Found", "text/plain")
+            return
+        accept = self.headers.get("Accept", "")
+        if "application/json" not in accept or "text/event-stream" not in accept:
+            self._send(406, b'{"error":"Not Acceptable"}')
+            return
+        msg = json.loads(body)
+        method, rid = msg.get("method"), msg.get("id")
+        headers = {}
+        if "issues_session" in self.faults:
+            headers["mcp-session-id"] = "0123456789abcdef"
+        if ("require_session" in self.faults and method != "initialize"
+                and "mcp-session-id" not in self.headers):
+            self._send(400, json.dumps({"jsonrpc": "2.0", "id": "server-error", "error": {
+                "code": -32600, "message": "Bad Request: Missing session ID"}}).encode())
+            return
+        answer = self._answer(method, msg.get("params") or {})
+        if "error" in answer:
+            payload = {"jsonrpc": "2.0", "id": rid, "error": answer["error"]}
+        else:
+            payload = {"jsonrpc": "2.0", "id": rid, "result": answer["result"]}
+        data = json.dumps(payload).encode()
+        if "sse" in self.faults:
+            self._send(200, b"event: message\r\ndata: " + data + b"\r\n\r\n",
+                       "text/event-stream", headers)
+        else:
+            self._send(200, data, "application/json", headers)
+
+    def _answer(self, method, params):
+        f = self.faults
+        if method == "initialize":
+            if "init_error" in f:
+                return {"error": {"code": -32603, "message": "stand-in: initialize broken"}}
+            return {"result": {
+                "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "rnv-color", "version": "3.4.11"},
+                "instructions": "stand-in",
+            }}
+        if method == "tools/list":
+            tools = [dict(t) for t in TOOLS]
+            if "tool_no_schema" in f:
+                tools[0] = {k: v for k, v in tools[0].items() if k != "inputSchema"}
+            if "tools_empty" in f:
+                tools = []
+            if "many_tools" in f:
+                tools += [_tool(f"extra_{i}", [], []) for i in range(40)]
+            return {"result": {"tools": tools}}
+        if method == "tools/call":
+            return {"result": self._call(params.get("name"), params.get("arguments") or {})}
+        return {"error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+    def _call(self, name, args):
+        f = self.faults
+
+        def ok(obj):
+            return {"content": [{"type": "text", "text": json.dumps(obj)}],
+                    "structuredContent": obj, "isError": False}
+
+        def refuse(text):
+            return {"content": [{"type": "text", "text": text}], "isError": True}
+
+        if name == "convert_color":
+            if set(args) - {"color", "to"} or args.get("color") is None:
+                return refuse(f"bad arguments {sorted(args)}")
+            if args["color"] != "brand gold":
+                return refuse(f"Unknown color {args['color']!r}")
+            return ok({"hex": "#d2bc94" if "wrong_gold" in f else "#d2bc93"})
+        if name == "save_palette":
+            if "store_read_only" in f:
+                return refuse("[Errno 30] Read-only file system: '/home/user/app/data'")
+            if "durable_true" in f:
+                return ok({"name": args.get("name"), "durable": True, "durable_reason": None})
+            reason = ("HF upload failed: 401 Unauthorized" if "other_reason" in f
+                      else "no HF_TOKEN: local working copy only")
+            return ok({"name": args.get("name"), "colors": ["#d2bc93"],
+                       "durable": False, "durable_reason": reason})
+        return refuse(f"Unknown tool: {name}")
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Server:
+    def __init__(self, faults=(), port=0):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), StandIn)
+        self.httpd.faults = set(faults)
+        self.httpd.hosts = []
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def address(self):
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    @property
+    def hosts(self):
+        return self.httpd.hosts
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def run_probe(address, wait=5.0):
+    out = io.StringIO()
+    code = probe.run(address, wait=wait, timeout=5.0, out=out)
+    return code, out.getvalue().splitlines()
+
+
+def results(lines):
+    """{probe name: (PASS|FAIL, detail)} from the probe's output."""
+    found = {}
+    for line in lines:
+        if line.startswith(("PASS  ", "FAIL  ")):
+            verdict, rest = line[:4], line[6:]
+            name, _, detail = rest.partition(": ")
+            found[name] = (verdict, detail)
+    return found
+
+
+class TestHealthy(unittest.TestCase):
+    def test_all_pass_against_a_healthy_server(self):
+        with Server() as s:
+            code, lines = run_probe(s.address)
+        r = results(lines)
+        self.assertEqual(list(r), PROBE_NAMES)
+        self.assertEqual({v for v, _ in r.values()}, {"PASS"}, lines)
+        self.assertEqual(lines[-1], "probe: 8 passed, 0 failed")
+        self.assertEqual(code, 0)
+        self.assertRegex(lines[1], r"^probe: first answer after \d+\.\d\ds$")
+
+    def test_every_request_carries_a_host_that_is_not_localhost(self):
+        with Server() as s:
+            run_probe(s.address)
+        self.assertTrue(s.hosts)
+        for h in s.hosts:
+            self.assertNotIn("localhost", h)
+            self.assertNotIn("127.0.0.1", h)
+
+    def test_no_tool_count_is_asserted(self):
+        with Server({"many_tools"}) as s:
+            code, lines = run_probe(s.address)
+        self.assertEqual(code, 0, lines)
+        self.assertIn("45 tools", results(lines)["tools/list"][1])
+
+
+class TestEachProbeCanFail(unittest.TestCase):
+    """One fault each; the named probe fails with its own message."""
+
+    def check(self, faults, probe_name, message, others_pass=True):
+        with Server(faults) as s:
+            code, lines = run_probe(s.address)
+        r = results(lines)
+        self.assertEqual(list(r), PROBE_NAMES, lines)
+        verdict, detail = r[probe_name]
+        self.assertEqual(verdict, "FAIL", lines)
+        self.assertIn(message, detail)
+        self.assertEqual(code, 1)
+        if others_pass:
+            failing = [n for n, (v, _) in r.items() if v == "FAIL"]
+            self.assertEqual(failing, [probe_name], lines)
+            self.assertEqual(lines[-1], "probe: 7 passed, 1 failed")
+        return r
+
+    def test_initialize(self):
+        r = self.check({"init_error"}, "initialize",
+                       'initialize answered a JSON-RPC error: {"code": -32603',
+                       others_pass=False)
+        # the no-session probe sends initialize too, so it fails with it; nothing else does
+        failing = [n for n, (v, _) in r.items() if v == "FAIL"]
+        self.assertEqual(failing, ["initialize", "two requests, no session id"])
+
+    def test_tools_list_malformed(self):
+        self.check({"tool_no_schema"}, "tools/list", "tool mix_colors has no inputSchema")
+
+    def test_tools_list_empty(self):
+        self.check({"tools_empty"}, "tools/list", "tools/list answered an empty list",
+                   others_pass=False)
+
+    def test_no_session_server_issues_a_session(self):
+        self.check({"issues_session"}, "two requests, no session id",
+                   "initialize issued Mcp-Session-Id '0123456789abcdef': the server is not stateless")
+
+    def test_no_session_server_requires_a_session(self):
+        r = self.check({"require_session"}, "two requests, no session id",
+                       "tools/list answered 400: ", others_pass=False)
+        self.assertIn("Missing session ID", r["two requests, no session id"][1])
+
+    def test_convert_color_wrong_answer(self):
+        self.check({"wrong_gold"}, "convert_color('brand gold')",
+                   "convert_color('brand gold') did not answer #d2bc93: ")
+
+    def test_save_palette_durable(self):
+        self.check({"durable_true"}, "save_palette", "durable is True, expected false")
+
+    def test_save_palette_other_reason(self):
+        self.check({"other_reason"}, "save_palette",
+                   "durable_reason is 'HF upload failed: 401 Unauthorized', expected it to "
+                   "contain 'no HF_TOKEN: local working copy only'")
+
+    def test_save_palette_store_not_writable(self):
+        self.check({"store_read_only"}, "save_palette",
+                   "save_palette refused: [Errno 30] Read-only file system")
+
+    def test_get_mcp(self):
+        self.check({"get_mcp_400"}, "GET /mcp", "GET /mcp answered 400, expected 405")
+
+    def test_glama(self):
+        self.check({"no_glama"}, "GET /.well-known/glama.json",
+                   "GET /.well-known/glama.json answered 404, expected 200")
+
+    def test_oauth_metadata_served(self):
+        self.check({"oauth_on"}, "GET /.well-known/oauth-protected-resource/mcp",
+                   "GET /.well-known/oauth-protected-resource/mcp answered 200, expected 404")
+
+    def test_sse_instead_of_json(self):
+        r = self.check({"sse"}, "initialize",
+                       "initialize answered as text/event-stream, not application/json "
+                       "(FASTMCP_JSON_RESPONSE not in effect)", others_pass=False)
+        # every POST probe fails for that reason; the GETs are unaffected
+        for name in PROBE_NAMES[1:5]:
+            self.assertEqual(r[name][0], "FAIL")
+            self.assertIn("not application/json", r[name][1])
+        for name in PROBE_NAMES[5:]:
+            self.assertEqual(r[name][0], "PASS")
+
+    def test_server_that_answers_only_localhost(self):
+        r = self.check({"reject_host"}, "GET /.well-known/glama.json",
+                       "GET /.well-known/glama.json answered 421, expected 200",
+                       others_pass=False)
+        self.assertEqual({v for v, _ in r.values()}, {"FAIL"})
+        self.assertIn("initialize answered 421: Invalid Host header", r["initialize"][1])
+
+
+class TestWaiting(unittest.TestCase):
+    def test_never_answers(self):
+        address = f"http://127.0.0.1:{_free_port()}"
+        start = time.monotonic()
+        code, lines = run_probe(address, wait=1.0)
+        self.assertGreaterEqual(time.monotonic() - start, 1.0)
+        self.assertIn("probe: no answer within 1s", lines)
+        r = results(lines)
+        self.assertEqual(list(r), PROBE_NAMES)
+        self.assertEqual({d for _, d in r.values()}, {"the server never answered"})
+        self.assertEqual(lines[-1], "probe: 0 passed, 8 failed")
+        self.assertEqual(code, 1)
+
+    def test_waits_for_a_slow_start_and_reports_it(self):
+        port = _free_port()
+        box = {}
+
+        def late():
+            time.sleep(1.0)
+            box["server"] = Server(port=port).__enter__()
+
+        t = threading.Thread(target=late)
+        t.start()
+        try:
+            code, lines = run_probe(f"http://127.0.0.1:{port}", wait=10.0)
+        finally:
+            t.join()
+            if "server" in box:
+                box["server"].__exit__(None, None, None)
+        self.assertEqual(code, 0, lines)
+        seconds = float(lines[1].removeprefix("probe: first answer after ").removesuffix("s"))
+        self.assertGreaterEqual(seconds, 0.9)
+
+
+class TestAsAScript(unittest.TestCase):
+    """Through the real entry point: the exit code is what CI reads."""
+
+    def script(self, address, *extra):
+        return subprocess.run([sys.executable, os.path.join(HERE, "probe.py"), address, *extra],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_exit_0_when_all_pass(self):
+        with Server() as s:
+            p = self.script(s.address)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.splitlines()[-1], "probe: 8 passed, 0 failed")
+
+    def test_exit_1_when_one_fails(self):
+        with Server({"wrong_gold"}) as s:
+            p = self.script(s.address)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.splitlines()[-1], "probe: 7 passed, 1 failed")
+        self.assertIn("FAIL  convert_color('brand gold'): ", p.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

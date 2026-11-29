@@ -1,0 +1,73 @@
+# Build the image the Lambda way and probe it (D6).
+#
+# No third-party action at all: every step is a plain `run:` line, with git and
+# docker as the runner has them, so there is no action tag to trust or SHA to pin
+# (decision 10). No path filter either: a check that does not run cannot be told
+# from one that passes.
+
+name: image
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      RNV_COLOR_MCP_URL: https://github.com/RNVizion/rnv-color-mcp.git
+      IMAGE: rnv-color-mcp-aws:probe
+    steps:
+      - name: Clone this repository at the commit under test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init -q aws
+          git -C aws -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C aws checkout -q --detach FETCH_HEAD
+          git -C aws log -1 --format='this repository at %H'
+
+      - name: Clone rnv-color-mcp at app/PIN
+        run: |
+          set -euo pipefail
+          read -r short full < aws/app/PIN || true
+          test -n "$short"
+          git clone -q --no-checkout "$RNV_COLOR_MCP_URL" src
+          git -C src checkout -q --detach "$short^{commit}"
+          head=$(git -C src rev-parse HEAD)
+          case "$head" in "$short"*) ;; *) echo "pin $short resolved to $head" >&2; exit 1 ;; esac
+          if [ -n "${full:-}" ] && [ "$head" != "$full" ]; then
+            echo "pin $short is $head, app/PIN says $full" >&2; exit 1
+          fi
+          echo "rnv-color-mcp at $head"
+
+      - name: Test the probe (Python 3.13)
+        run: docker run --rm -v "$PWD/aws/scripts:/scripts:ro" python:3.13-slim python /scripts/test_probe.py
+
+      - name: Build the image
+        run: docker build -t "$IMAGE" -f aws/app/Dockerfile src
+
+      - name: Run it as Lambda would (read-only, /tmp only, a user that owns nothing)
+        run: docker run -d --name rnvprobe --read-only --tmpfs /tmp --user 993:990 -p 7860:7860 "$IMAGE"
+
+      - name: Probe it (Python 3.13)
+        run: docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" python:3.13-slim python /scripts/probe.py http://localhost:7860
+
+      - name: Server log
+        if: always()
+        run: docker logs rnvprobe || true
+
+      - name: Remove the container
+        if: always()
+        run: docker rm -f rnvprobe || true

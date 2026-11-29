@@ -1,0 +1,40 @@
+# rnv-color-mcp, run the Lambda way.
+#
+# The build context is a checkout of rnv-color-mcp at the commit in app/PIN, not
+# this repository: CI makes it with git, and locally it is the rnv-color-mcp
+# clone itself:
+#
+#   docker build -t rnv-color-mcp-aws:probe -f ../rnv-color-mcp-aws/app/Dockerfile .
+#
+# Written against rnv-color-mcp's own Dockerfile as read at the pin, and differing
+# from it on purpose (D5): that file makes a uid-1000 user, installs with
+# `pip install --user` into its home, and keeps palettes under the app tree. Here
+# everything is installed as root and owned by root; the container is run
+# read-only as a user that owns nothing in it (--user 993:990, as Lambda runs a
+# function as a user of its own), with /tmp its one writable path.
+
+FROM python:3.13-slim
+
+# The Lambda Web Adapter (D3). Its digest is written beside the tag by a later
+# pull request, once a build has shown it (Y6).
+COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:1.1.0 /lambda-adapter /opt/extensions/lambda-adapter
+
+WORKDIR /var/task
+
+# Installed as root, hash-checked: requirements.txt carries a hash for every
+# pin, which puts pip in hash-checking mode.
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+# Decision 17's environment, exactly.
+ENV FASTMCP_STATELESS_HTTP=true \
+    FASTMCP_JSON_RESPONSE=true \
+    RNV_PALETTE_STORE=/tmp/palettes.json \
+    PORT=7860 \
+    AWS_LWA_READINESS_CHECK_PATH=/.well-known/glama.json
+
+EXPOSE 7860
+
+CMD ["python", "server.py"]

@@ -1,0 +1,341 @@
+# GitHub's OIDC provider and the three roles (decision 9, D4, D5).
+#
+# Neither CI role can change IAM, nor anything made in this configuration: those
+# change only by hand, in CloudShell.
+
+resource "aws_iam_openid_connect_provider" "github" {
+  url            = "https://token.actions.githubusercontent.com"
+  client_id_list = ["sts.amazonaws.com"]
+  # No thumbprint_list: for GitHub, IAM validates against its own trusted CAs and
+  # ignores any thumbprint (the provider's documentation, 6.74.0).
+}
+
+# Trust: GitHub's token, for the audience sts.amazonaws.com, for one subject.
+data "aws_iam_policy_document" "trust_plan" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.github.arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+
+    # This repository's pull requests, and nothing else.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["repo:${local.github_repository}:pull_request"]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "trust_deploy" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.github.arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+
+    # This repository's main, and nothing else.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["repo:${local.github_repository}:ref:refs/heads/main"]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "trust_function" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [local.account]
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
+# The plan role: reads, and writes nothing (D4). It reads what a plan of
+# bootstrap and of Session 3's stack refreshes, by name, and the state's objects.
+# It holds no lock, so the plan job runs with -lock=false.
+
+data "aws_iam_policy_document" "plan" {
+  statement {
+    sid       = "StateList"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.state.arn]
+  }
+
+  statement {
+    sid     = "StateRead"
+    actions = ["s3:GetObject"]
+    resources = [
+      "${aws_s3_bucket.state.arn}/${local.bootstrap_state_key}",
+      "${aws_s3_bucket.state.arn}/${local.stack_state_key}",
+    ]
+  }
+
+  # Bootstrap's own resources, refreshed.
+  statement {
+    sid = "BucketRead"
+    actions = [
+      "s3:GetBucket*",
+      "s3:GetAccelerateConfiguration",
+      "s3:GetEncryptionConfiguration",
+      "s3:GetLifecycleConfiguration",
+      "s3:GetReplicationConfiguration",
+    ]
+    resources = [aws_s3_bucket.state.arn]
+  }
+
+  statement {
+    sid       = "OidcProviderRead"
+    actions   = ["iam:GetOpenIDConnectProvider"]
+    resources = [aws_iam_openid_connect_provider.github.arn]
+  }
+
+  statement {
+    sid = "RolesRead"
+    actions = [
+      "iam:GetRole",
+      "iam:GetRolePolicy",
+      "iam:ListAttachedRolePolicies",
+      "iam:ListRolePolicies",
+    ]
+    resources = [local.plan_role_arn, local.deploy_role_arn, local.fn_role_arn]
+  }
+
+  statement {
+    sid = "RepositoryRead"
+    actions = [
+      "ecr:DescribeImages",
+      "ecr:DescribeRepositories",
+      "ecr:GetLifecyclePolicy",
+      "ecr:GetRepositoryPolicy",
+      "ecr:ListTagsForResource",
+    ]
+    resources = [aws_ecr_repository.app.arn]
+  }
+
+  # Session 3's stack, refreshed: the function, its URL and permissions, its log group.
+  statement {
+    sid = "FunctionRead"
+    actions = [
+      "lambda:GetFunction",
+      "lambda:GetFunctionCodeSigningConfig",
+      "lambda:GetFunctionConcurrency",
+      "lambda:GetFunctionConfiguration",
+      "lambda:GetFunctionRecursionConfig",
+      "lambda:GetFunctionUrlConfig",
+      "lambda:GetPolicy",
+      "lambda:GetRuntimeManagementConfig",
+      "lambda:ListTags",
+      "lambda:ListVersionsByFunction",
+    ]
+    resources = [local.function_arn]
+  }
+
+  statement {
+    sid       = "LogGroupList"
+    actions   = ["logs:DescribeLogGroups"]
+    resources = ["arn:${local.partition}:logs:${local.region}:${local.account}:log-group:*"]
+  }
+
+  statement {
+    sid       = "LogGroupRead"
+    actions   = ["logs:ListTagsForResource", "logs:ListTagsLogGroup"]
+    resources = [local.log_group_arn, "${local.log_group_arn}:*"]
+  }
+}
+
+resource "aws_iam_role" "plan" {
+  name               = local.plan_role_name
+  description        = "Read-only terraform plan for pull requests of ${local.github_repository}"
+  assume_role_policy = data.aws_iam_policy_document.trust_plan.json
+}
+
+resource "aws_iam_role_policy" "plan" {
+  name   = "plan-read-only"
+  role   = aws_iam_role.plan.id
+  policy = data.aws_iam_policy_document.plan.json
+}
+
+# ---------------------------------------------------------------------------
+# The deploy role: only what Session 3's stack does (D4). The function, its URL
+# and permissions, its log group; a push to the repository; PassRole on the
+# function's role alone; the stack's state with its lock. No IAM change, and
+# nothing bootstrap made can be changed.
+
+data "aws_iam_policy_document" "deploy" {
+  statement {
+    sid       = "StateList"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.state.arn]
+  }
+
+  statement {
+    sid       = "StackStateReadWrite"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${aws_s3_bucket.state.arn}/${local.stack_state_key}"]
+  }
+
+  statement {
+    sid       = "StackStateLock"
+    actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+    resources = ["${aws_s3_bucket.state.arn}/${local.stack_state_key}.tflock"]
+  }
+
+  statement {
+    sid = "Function"
+    actions = [
+      "lambda:AddPermission",
+      "lambda:CreateFunction",
+      "lambda:CreateFunctionUrlConfig",
+      "lambda:DeleteFunction",
+      "lambda:DeleteFunctionConcurrency",
+      "lambda:DeleteFunctionUrlConfig",
+      "lambda:GetFunction",
+      "lambda:GetFunctionCodeSigningConfig",
+      "lambda:GetFunctionConcurrency",
+      "lambda:GetFunctionConfiguration",
+      "lambda:GetFunctionRecursionConfig",
+      "lambda:GetFunctionUrlConfig",
+      "lambda:GetPolicy",
+      "lambda:GetRuntimeManagementConfig",
+      "lambda:ListTags",
+      "lambda:ListVersionsByFunction",
+      "lambda:PutFunctionConcurrency",
+      "lambda:RemovePermission",
+      "lambda:TagResource",
+      "lambda:UntagResource",
+      "lambda:UpdateFunctionCode",
+      "lambda:UpdateFunctionConfiguration",
+      "lambda:UpdateFunctionUrlConfig",
+    ]
+    resources = [local.function_arn]
+  }
+
+  statement {
+    sid       = "LogGroupList"
+    actions   = ["logs:DescribeLogGroups"]
+    resources = ["arn:${local.partition}:logs:${local.region}:${local.account}:log-group:*"]
+  }
+
+  statement {
+    sid = "LogGroup"
+    actions = [
+      "logs:CreateLogGroup",
+      "logs:DeleteLogGroup",
+      "logs:DeleteRetentionPolicy",
+      "logs:ListTagsForResource",
+      "logs:ListTagsLogGroup",
+      "logs:PutRetentionPolicy",
+      "logs:TagResource",
+      "logs:UntagResource",
+    ]
+    resources = [local.log_group_arn, "${local.log_group_arn}:*"]
+  }
+
+  # GetAuthorizationToken has no resource of its own; it gives a registry login,
+  # and what that login may do is the statement below.
+  statement {
+    sid       = "RegistryLogin"
+    actions   = ["ecr:GetAuthorizationToken"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid = "ImagePush"
+    actions = [
+      "ecr:BatchCheckLayerAvailability",
+      "ecr:BatchGetImage",
+      "ecr:CompleteLayerUpload",
+      "ecr:DescribeImages",
+      "ecr:DescribeRepositories",
+      "ecr:GetDownloadUrlForLayer",
+      "ecr:InitiateLayerUpload",
+      "ecr:PutImage",
+      "ecr:UploadLayerPart",
+    ]
+    resources = [aws_ecr_repository.app.arn]
+  }
+
+  statement {
+    sid       = "FunctionRoleRead"
+    actions   = ["iam:GetRole"]
+    resources = [local.fn_role_arn]
+  }
+
+  statement {
+    sid       = "FunctionRolePass"
+    actions   = ["iam:PassRole"]
+    resources = [local.fn_role_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["lambda.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "deploy" {
+  name               = local.deploy_role_name
+  description        = "Deploy of the stack from main of ${local.github_repository}"
+  assume_role_policy = data.aws_iam_policy_document.trust_deploy.json
+}
+
+resource "aws_iam_role_policy" "deploy" {
+  name   = "deploy-stack"
+  role   = aws_iam_role.deploy.id
+  policy = data.aws_iam_policy_document.deploy.json
+}
+
+# ---------------------------------------------------------------------------
+# The function's execution role (D5): writes its own log group, nothing else.
+# Made here so the stack passes a role and never makes one.
+
+data "aws_iam_policy_document" "function" {
+  statement {
+    sid       = "OwnLogGroup"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["${local.log_group_arn}:*"]
+  }
+}
+
+resource "aws_iam_role" "function" {
+  name               = local.function_role_name
+  description        = "Execution role of the Lambda function ${local.function_name}"
+  assume_role_policy = data.aws_iam_policy_document.trust_function.json
+}
+
+resource "aws_iam_role_policy" "function" {
+  name   = "own-log-group"
+  role   = aws_iam_role.function.id
+  policy = data.aws_iam_policy_document.function.json
+}

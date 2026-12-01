@@ -1,0 +1,190 @@
+# Check the Terraform on every pull request, and plan it with the plan role (D2).
+#
+# No third-party action at all, as in image.yml: Terraform is fetched from
+# HashiCorp and checked against its signed sums, and the plan role is assumed with
+# GitHub's OIDC token written to a file, named to the AWS provider (and its S3
+# backend) by AWS_ROLE_ARN and AWS_WEB_IDENTITY_TOKEN_FILE. No key is stored
+# anywhere (decision 9). No path filter: a check that does not run cannot be told
+# from one that passes.
+
+name: pr
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  TF_VERSION: 1.17.2
+  # HashiCorp's release key, primary key fingerprint.
+  HASHICORP_KEY_FPR: C874011F0AB405110D02105534365D9472D7468F
+  AWS_REGION: us-east-2
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  # The configurations checked and planned, one per line. Session 3 adds `stack`.
+  TF_DIRS: >-
+    bootstrap
+
+jobs:
+  # fmt, validate: no AWS, no id-token.
+  terraform:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Clone this repository at the commit under test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init -q aws
+          git -C aws -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C aws checkout -q --detach FETCH_HEAD
+          git -C aws log -1 --format='this repository at %H'
+
+      - name: Install Terraform, checked against HashiCorp's signed sums
+        run: |
+          set -euo pipefail
+          zip="terraform_${TF_VERSION}_linux_amd64.zip"
+          sums="terraform_${TF_VERSION}_SHA256SUMS"
+          get="$RUNNER_TEMP/tf-get"; bin="$RUNNER_TEMP/tf-bin"
+          mkdir -p "$get" "$bin"; cd "$get"
+          for f in "$zip" "$sums" "$sums.sig"; do
+            curl -fsSLO "https://releases.hashicorp.com/terraform/${TF_VERSION}/$f"
+          done
+          curl -fsSL https://www.hashicorp.com/.well-known/pgp-key.txt -o hashicorp.asc
+          export GNUPGHOME="$get/gnupg"; mkdir -m 700 "$GNUPGHOME"
+          # The key file must hold one primary key, the one named above.
+          fprs=$(gpg --show-keys --with-colons hashicorp.asc | awk -F: '$1=="pub"{p=1;next} p&&$1=="fpr"{print $10;p=0}')
+          [ "$fprs" = "$HASHICORP_KEY_FPR" ] || { echo "unexpected key: $fprs" >&2; exit 1; }
+          gpg --batch --quiet --import hashicorp.asc
+          # VALIDSIG's last field is the primary key's fingerprint.
+          gpg --batch --status-fd 1 --verify "$sums.sig" "$sums" 2>/dev/null \
+            | awk -v k="$HASHICORP_KEY_FPR" '$2=="VALIDSIG" && $NF==k {ok=1} END{exit !ok}' \
+            || { echo "SHA256SUMS signature not valid by $HASHICORP_KEY_FPR" >&2; exit 1; }
+          grep " ${zip}\$" "$sums" | sha256sum -c -
+          unzip -q -o "$zip" terraform -d "$bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/terraform" version
+
+      - name: fmt
+        working-directory: aws
+        run: terraform fmt -check -recursive -diff
+
+      - name: validate
+        working-directory: aws
+        run: |
+          set -euo pipefail
+          for d in $TF_DIRS; do
+            echo "::group::$d"
+            terraform -chdir="$d" init -backend=false
+            terraform -chdir="$d" validate
+            echo "::endgroup::"
+          done
+
+  # plan, with the plan role: the only job that may ask GitHub for an OIDC token.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      AWS_ROLE_ARN: ${{ vars.AWS_PLAN_ROLE_ARN }}
+      AWS_ROLE_SESSION_NAME: pr-${{ github.run_id }}
+    steps:
+      - name: Keep the account's number and the bucket's name out of the log
+        run: |
+          set -euo pipefail
+          [ -n "$TF_STATE_BUCKET" ] || { echo "repository variable TF_STATE_BUCKET is not set" >&2; exit 1; }
+          [ -n "$AWS_ROLE_ARN" ] || { echo "repository variable AWS_PLAN_ROLE_ARN is not set" >&2; exit 1; }
+          account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
+          [[ "$account" =~ ^[0-9]{12}$ ]] || { echo "AWS_PLAN_ROLE_ARN is not a role ARN" >&2; exit 1; }
+          echo "::add-mask::$account"
+          echo "::add-mask::$TF_STATE_BUCKET"
+          echo "::add-mask::$AWS_ROLE_ARN"
+
+      - name: Clone this repository at the commit under test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init -q aws
+          git -C aws -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C aws checkout -q --detach FETCH_HEAD
+          git -C aws log -1 --format='this repository at %H'
+
+      - name: Install Terraform, checked against HashiCorp's signed sums
+        run: |
+          set -euo pipefail
+          zip="terraform_${TF_VERSION}_linux_amd64.zip"
+          sums="terraform_${TF_VERSION}_SHA256SUMS"
+          get="$RUNNER_TEMP/tf-get"; bin="$RUNNER_TEMP/tf-bin"
+          mkdir -p "$get" "$bin"; cd "$get"
+          for f in "$zip" "$sums" "$sums.sig"; do
+            curl -fsSLO "https://releases.hashicorp.com/terraform/${TF_VERSION}/$f"
+          done
+          curl -fsSL https://www.hashicorp.com/.well-known/pgp-key.txt -o hashicorp.asc
+          export GNUPGHOME="$get/gnupg"; mkdir -m 700 "$GNUPGHOME"
+          # The key file must hold one primary key, the one named above.
+          fprs=$(gpg --show-keys --with-colons hashicorp.asc | awk -F: '$1=="pub"{p=1;next} p&&$1=="fpr"{print $10;p=0}')
+          [ "$fprs" = "$HASHICORP_KEY_FPR" ] || { echo "unexpected key: $fprs" >&2; exit 1; }
+          gpg --batch --quiet --import hashicorp.asc
+          # VALIDSIG's last field is the primary key's fingerprint.
+          gpg --batch --status-fd 1 --verify "$sums.sig" "$sums" 2>/dev/null \
+            | awk -v k="$HASHICORP_KEY_FPR" '$2=="VALIDSIG" && $NF==k {ok=1} END{exit !ok}' \
+            || { echo "SHA256SUMS signature not valid by $HASHICORP_KEY_FPR" >&2; exit 1; }
+          grep " ${zip}\$" "$sums" | sha256sum -c -
+          unzip -q -o "$zip" terraform -d "$bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/terraform" version
+
+      - name: GitHub's OIDC token, to a file
+        run: |
+          set -euo pipefail
+          token_file="$RUNNER_TEMP/aws-web-identity-token"
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" \
+            | jq -er .value > "$token_file"
+          chmod 600 "$token_file"
+          echo "AWS_WEB_IDENTITY_TOKEN_FILE=$token_file" >> "$GITHUB_ENV"
+
+      - name: plan
+        working-directory: aws
+        run: |
+          set -euo pipefail
+          account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
+          for d in $TF_DIRS; do
+            echo "::group::$d"
+            terraform -chdir="$d" init -backend-config="bucket=$TF_STATE_BUCKET"
+            set +e
+            terraform -chdir="$d" plan -lock=false -no-color > "$RUNNER_TEMP/plan-$d.txt" 2>&1
+            rc=$?
+            set -e
+            echo "::endgroup::"
+            # The summary is not masked as the log is: the number and the name are
+            # taken out by hand.
+            {
+              echo "### terraform plan: \`$d\`"
+              echo '```'
+              sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g" "$RUNNER_TEMP/plan-$d.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/plan-$d.txt"
+            [ "$rc" -eq 0 ] || exit "$rc"
+          done
+
+      - name: Remove the token
+        if: always()
+        run: rm -f "$RUNNER_TEMP/aws-web-identity-token"

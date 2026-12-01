@@ -85,6 +85,13 @@ data "aws_iam_policy_document" "trust_function" {
 # It holds no lock, so the plan job runs with -lock=false.
 
 data "aws_iam_policy_document" "plan" {
+  # s3:ListBucket is left without an s3:prefix condition. The S3 backend's
+  # documentation (read 1 December 2026) does not name the prefixes it lists, and
+  # a condition allowing only the state keys and their .tflock files may deny a
+  # list the backend makes on every init and plan (believed to be "env:/", the
+  # default workspace_key_prefix; not read from its source). It is held to the
+  # state bucket, and shows key names only: reading a state needs s3:GetObject on
+  # its key, granted below for the keys this role uses alone.
   statement {
     sid       = "StateList"
     actions   = ["s3:ListBucket"]
@@ -202,6 +209,13 @@ resource "aws_iam_role_policy" "plan" {
 # nothing bootstrap made can be changed.
 
 data "aws_iam_policy_document" "deploy" {
+  # s3:ListBucket is left without an s3:prefix condition. The S3 backend's
+  # documentation (read 1 December 2026) does not name the prefixes it lists, and
+  # a condition allowing only the state keys and their .tflock files may deny a
+  # list the backend makes on every init and plan (believed to be "env:/", the
+  # default workspace_key_prefix; not read from its source). It is held to the
+  # state bucket, and shows key names only: reading a state needs s3:GetObject on
+  # its key, granted below for the keys this role uses alone.
   statement {
     sid       = "StateList"
     actions   = ["s3:ListBucket"]

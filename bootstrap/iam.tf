@@ -101,6 +101,11 @@ data "aws_iam_policy_document" "plan" {
   }
 
   # Bootstrap's own resources, refreshed.
+  #
+  # s3:GetBucket* can be no narrower in what it reaches: its resource is the state
+  # bucket's ARN alone, and every action it matches reads a setting of that bucket
+  # (policy, ACL, versioning, tags and the rest a refresh of aws_s3_bucket reads),
+  # never an object, which only s3:GetObject on "<bucket>/<key>" reads.
   statement {
     sid = "BucketRead"
     actions = [
@@ -160,6 +165,11 @@ data "aws_iam_policy_document" "plan" {
     resources = [local.function_arn]
   }
 
+  # logs:DescribeLogGroups cannot be limited to one log group: the Service
+  # Authorization Reference for CloudWatch Logs (list_logs.html, read 1 December
+  # 2026) lists no resource type for it, where DescribeLogStreams lists log-group.
+  # It is held to this account and region, and lists log groups' settings, never
+  # their events.
   statement {
     sid       = "LogGroupList"
     actions   = ["logs:DescribeLogGroups"]
@@ -240,6 +250,11 @@ data "aws_iam_policy_document" "deploy" {
     resources = [local.function_arn]
   }
 
+  # logs:DescribeLogGroups cannot be limited to one log group: the Service
+  # Authorization Reference for CloudWatch Logs (list_logs.html, read 1 December
+  # 2026) lists no resource type for it, where DescribeLogStreams lists log-group.
+  # It is held to this account and region, and lists log groups' settings, never
+  # their events.
   statement {
     sid       = "LogGroupList"
     actions   = ["logs:DescribeLogGroups"]

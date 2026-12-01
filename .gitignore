@@ -1,0 +1,10 @@
+# Terraform's working directory, state, local overrides and saved plans.
+.terraform/
+*.tfstate
+*.tfstate.*
+*_override.tf
+*_override.tf.json
+override.tf
+override.tf.json
+*.plan
+*.tfplan

@@ -15,9 +15,9 @@
 
 FROM python:3.13-slim
 
-# The Lambda Web Adapter (D3). Its digest is written beside the tag by a later
-# pull request, once a build has shown it (Y6).
-COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:1.1.0 /lambda-adapter /opt/extensions/lambda-adapter
+# The Lambda Web Adapter (D3), pinned by the digest Session 1's build showed (Y6):
+# the tag names it, the digest is what is pulled.
+COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:1.1.0@sha256:17cfd08eff1dfea3f6a9a1e9c65fdac80aa4919b6085e746615530f43f57d2f1 /lambda-adapter /opt/extensions/lambda-adapter
 
 WORKDIR /var/task
 

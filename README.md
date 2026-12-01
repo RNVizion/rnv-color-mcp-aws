@@ -84,11 +84,12 @@ export PATH=~/bin:$PATH
 git clone -q --branch session-2-bootstrap https://github.com/RNVizion/rnv-color-mcp-aws && cd rnv-color-mcp-aws/bootstrap
 git log -1 --format=%h
 printf 'terraform {\n  backend "local" {}\n}\n' > backend_override.tf
+export TF_DATA_DIR=/tmp/tf-bootstrap
 terraform init -input=false
 terraform plan -input=false -out=first.plan
 ```
 
-The commit `git log` prints must be the head of the branch you mean to apply. The plan must **add** the bucket and its settings, the OIDC provider, three roles and their policies, and the ECR repository and its settings, and **change and destroy nothing**. Then:
+`TF_DATA_DIR` must be exported before `init`: the AWS provider does not fit in CloudShell's 1 GB home, so Terraform's `.terraform` directory goes to `/tmp`. Every later `terraform` command must run in a shell where it is still exported. The commit `git log` prints must be the head of the branch you mean to apply. The plan must **add** the bucket and its settings, the OIDC provider, three roles and their policies, and the ECR repository and its settings, and **change and destroy nothing**. Then:
 
 ```
 terraform apply first.plan

@@ -10,6 +10,18 @@ resource "aws_iam_openid_connect_provider" "github" {
   # ignores any thumbprint (the provider's documentation, 6.74.0).
 }
 
+# GitHub's changelog of 23 April 2026: repositories created on or after 15 July
+# 2026 get immutable subject claims, which name the owner and the repository by
+# id as well as by name ("repo:<owner>@<owner id>/<repo>@<repo id>:..."). A
+# repository deleted and remade under the same name gets a new id, so it cannot
+# match these subjects.
+locals {
+  github_owner_id      = "18348535"
+  github_repository_id = "1475100954"
+
+  github_subject_repo = "repo:RNVizion@${local.github_owner_id}/rnv-color-mcp-aws@${local.github_repository_id}"
+}
+
 # Trust: GitHub's token, for the audience sts.amazonaws.com, for one subject.
 data "aws_iam_policy_document" "trust_plan" {
   statement {
@@ -31,7 +43,7 @@ data "aws_iam_policy_document" "trust_plan" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${local.github_repository}:pull_request"]
+      values   = ["${local.github_subject_repo}:pull_request"]
     }
   }
 }
@@ -56,7 +68,7 @@ data "aws_iam_policy_document" "trust_deploy" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${local.github_repository}:ref:refs/heads/main"]
+      values   = ["${local.github_subject_repo}:ref:refs/heads/main"]
     }
   }
 }

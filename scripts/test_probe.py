@@ -85,6 +85,10 @@ class StandIn(BaseHTTPRequestHandler):
 
     def _host_ok(self):
         self.server.hosts.append(self.headers.get("Host", ""))
+        if time.monotonic() < self.server.forbid_until:
+            # A new function URL whose permissions have not taken effect yet.
+            self._send(403, b'{"Message":"Forbidden"}')
+            return False
         if "reject_host" in self.faults:
             host = self.headers.get("Host", "").split(":")[0]
             if host not in ("localhost", "127.0.0.1"):
@@ -165,6 +169,14 @@ class StandIn(BaseHTTPRequestHandler):
                 tools = []
             if "many_tools" in f:
                 tools += [_tool(f"extra_{i}", [], []) for i in range(40)]
+            if "extra_tool" in f:
+                tools.append(_tool("extra_tool", [], []))
+            if "desc_changed" in f:
+                tools[1] = dict(tools[1], description="stand-in convert_color, reworded")
+            if "schema_changed" in f:
+                tools[1] = _tool("convert_color", ["color"], ["color", "to", "space"])
+            if "dup_tool" in f:
+                tools.append(dict(tools[1]))
             return {"result": {"tools": tools}}
         if method == "tools/call":
             return {"result": self._call(params.get("name"), params.get("arguments") or {})}
@@ -205,10 +217,11 @@ def _free_port():
 
 
 class Server:
-    def __init__(self, faults=(), port=0):
+    def __init__(self, faults=(), port=0, forbid_for=0.0):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", port), StandIn)
         self.httpd.faults = set(faults)
         self.httpd.hosts = []
+        self.httpd.forbid_until = time.monotonic() + forbid_for
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
     @property
@@ -393,6 +406,111 @@ class TestWaiting(unittest.TestCase):
         self.assertGreaterEqual(seconds, 0.9)
 
 
+class TestHost(unittest.TestCase):
+    """A local address gets a function URL's shape; any other keeps its own name."""
+
+    def test_local_addresses_get_the_probe_host(self):
+        for address in ("http://127.0.0.1:7860", "http://localhost:7860", "http://[::1]:7860"):
+            self.assertEqual(probe.Client(address, 1.0).host,
+                             "probe0000000000.lambda-url.us-east-2.on.aws", address)
+
+    def test_a_function_url_is_reached_by_its_own_name(self):
+        c = probe.Client("https://abcdefghij.lambda-url.us-east-2.on.aws/", 1.0)
+        self.assertEqual(c.host, "abcdefghij.lambda-url.us-east-2.on.aws")
+        self.assertEqual(c.scheme, "https")
+        self.assertEqual(c.prefix, "")
+
+
+class TestNotReady(unittest.TestCase):
+    """A new function URL can answer 403 before its permissions take effect."""
+
+    def test_403_is_waited_past_when_named(self):
+        with Server(forbid_for=1.0) as s:
+            out = io.StringIO()
+            code = probe.run(s.address, wait=10.0, timeout=5.0, out=out, not_ready=[403])
+        lines = out.getvalue().splitlines()
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(lines[-1], "probe: 8 passed, 0 failed")
+        seconds = float(lines[1].removeprefix("probe: first answer after ").removesuffix("s"))
+        self.assertGreaterEqual(seconds, 0.9)
+        self.assertRegex(lines[2], r"^probe: answered 403 until \d+\.\d\ds$")
+
+    def test_403_is_an_answer_when_not_named(self):
+        with Server(forbid_for=30.0) as s:
+            code, lines = run_probe(s.address)
+        self.assertEqual(code, 1)
+        self.assertIn("GET /.well-known/glama.json answered 403, expected 200",
+                      results(lines)["GET /.well-known/glama.json"][1])
+
+    def test_403_until_the_wait_runs_out(self):
+        with Server(forbid_for=30.0) as s:
+            out = io.StringIO()
+            code = probe.run(s.address, wait=1.0, timeout=5.0, out=out, not_ready=[403])
+        lines = out.getvalue().splitlines()
+        self.assertEqual(code, 1)
+        self.assertIn("probe: no answer within 1s", lines)
+        self.assertTrue(any(l.startswith("probe: answered 403 until ") for l in lines), lines)
+        self.assertEqual(lines[-1], "probe: 0 passed, 8 failed")
+
+
+def run_compare(a, b, wait=5.0):
+    out = io.StringIO()
+    code = probe.compare(a, b, wait=wait, timeout=5.0, out=out)
+    return code, out.getvalue().splitlines()
+
+
+class TestCompareTools(unittest.TestCase):
+    """tools/list from two servers: names, descriptions and input schemas (decision 15)."""
+
+    def test_the_same(self):
+        with Server() as a, Server() as b:
+            code, lines = run_compare(a.address, b.address)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(lines[-1], "tools/list: the same (5 tools)")
+
+    def test_order_does_not_matter(self):
+        reordered = [dict(t, inputSchema=dict(reversed(list(t["inputSchema"].items()))))
+                     for t in reversed(TOOLS)]
+        self.assertEqual(probe.tool_differences(TOOLS, reordered), [])
+
+    def test_a_tool_only_at_one(self):
+        with Server() as a, Server({"extra_tool"}) as b:
+            code, lines = run_compare(a.address, b.address)
+        self.assertEqual(code, 1, lines)
+        self.assertIn("only at b: extra_tool", lines)
+        self.assertEqual(lines[-1], "tools/list: differs")
+
+    def test_a_description_differs(self):
+        with Server({"desc_changed"}) as a, Server() as b:
+            code, lines = run_compare(a.address, b.address)
+        self.assertEqual(code, 1, lines)
+        self.assertIn("convert_color: description differs", lines)
+        self.assertNotIn("convert_color: inputSchema differs", lines)
+        self.assertEqual(lines[-1], "tools/list: differs")
+
+    def test_an_input_schema_differs(self):
+        with Server() as a, Server({"schema_changed"}) as b:
+            code, lines = run_compare(a.address, b.address)
+        self.assertEqual(code, 1, lines)
+        self.assertIn("convert_color: inputSchema differs", lines)
+        self.assertNotIn("convert_color: description differs", lines)
+        self.assertTrue(any('"space"' in l and l.lstrip().startswith("+") for l in lines), lines)
+
+    def test_a_tool_listed_twice_is_not_compared(self):
+        with Server() as a, Server({"dup_tool"}) as b:
+            code, lines = run_compare(a.address, b.address)
+        self.assertEqual(code, 2, lines)
+        self.assertIn("tools/list: b could not be read: tool convert_color is listed twice", lines)
+        self.assertEqual(lines[-1], "tools/list: not compared")
+
+    def test_one_never_answers(self):
+        with Server() as a:
+            code, lines = run_compare(a.address, f"http://127.0.0.1:{_free_port()}", wait=1.0)
+        self.assertEqual(code, 2, lines)
+        self.assertIn("tools/list: b never answered within 1s", lines)
+        self.assertEqual(lines[-1], "tools/list: not compared")
+
+
 class TestAsAScript(unittest.TestCase):
     """Through the real entry point: the exit code is what CI reads."""
 
@@ -412,6 +530,29 @@ class TestAsAScript(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertEqual(p.stdout.splitlines()[-1], "probe: 7 passed, 1 failed")
         self.assertIn("FAIL  convert_color('brand gold'): ", p.stdout)
+
+    def test_compare_exit_0_when_the_same(self):
+        with Server() as a, Server() as b:
+            p = self.script("--compare-tools", a.address, b.address)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.splitlines()[-1], "tools/list: the same (5 tools)")
+
+    def test_compare_exit_1_when_they_differ(self):
+        with Server() as a, Server({"schema_changed"}) as b:
+            p = self.script("--compare-tools", a.address, b.address)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.splitlines()[-1], "tools/list: differs")
+
+    def test_not_ready_status_through_the_script(self):
+        with Server(forbid_for=1.0) as s:
+            p = self.script(s.address, "--wait", "10", "--not-ready-status", "403")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertRegex(p.stdout, r"probe: answered 403 until \d+\.\d\ds")
+
+    def test_address_and_compare_are_exclusive(self):
+        p = self.script("http://127.0.0.1:1", "--compare-tools", "http://a", "http://b")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("give either an address or --compare-tools A B", p.stderr)
 
 
 if __name__ == "__main__":

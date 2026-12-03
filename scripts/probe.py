@@ -3,22 +3,36 @@
 Probe a running rnv-color-mcp image from outside, the way Lambda will reach it.
 
     python scripts/probe.py http://localhost:7860
+    python scripts/probe.py https://<url-id>.lambda-url.us-east-2.on.aws --not-ready-status 403
+    python scripts/probe.py --compare-tools http://localhost:7860 https://<url-id>.lambda-url.us-east-2.on.aws
 
 Python 3.13, the standard library alone. Every request carries a Host that is
-not localhost (a Lambda function URL's shape), and every request opens its own
-connection with no Mcp-Session-Id, as separate Lambda invocations would.
+not localhost: for a local address, a Lambda function URL's shape; for any
+other address, that address's own host (a function URL is reached by its own
+name). Every request opens its own connection with no Mcp-Session-Id, as
+separate Lambda invocations would.
 
 It waits for the server's first answer and prints how long that took, then
 prints one line per probe and a last line, `probe: N passed, M failed`. It exits
-0 only when every probe passes.
+0 only when every probe passes. With --not-ready-status, an answer with that
+status counts as not answered yet while it waits (a new function URL can answer
+403 until its permissions take effect).
 
 It asserts no tool count (decision 15): tools/list must answer with tools that
 are well formed and include the two the later probes call, and nothing more.
+
+--compare-tools asks two servers for tools/list and requires the same tools,
+by name, description and input schema (decision 15: the function URL against
+the same image run locally). It prints each difference and a last line,
+`tools/list: the same (N tools)` or `tools/list: differs`, and exits 0 only
+when they are the same.
 """
 from __future__ import annotations
 
 import argparse
+import difflib
 import http.client
+import ipaddress
 import json
 import sys
 import time
@@ -42,10 +56,19 @@ class ProbeError(Exception):
     """A probe's failure, with the reason it prints."""
 
 
+def _is_local(hostname: str) -> bool:
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
 class Client:
     """One HTTP connection per request, a non-localhost Host on each."""
 
-    def __init__(self, address: str, timeout: float, host: str = PROBE_HOST):
+    def __init__(self, address: str, timeout: float, host: str | None = None):
         parts = urllib.parse.urlsplit(address)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError(f"address must be http(s)://host[:port], got {address!r}")
@@ -54,6 +77,9 @@ class Client:
         self.port = parts.port
         self.prefix = parts.path.rstrip("/")
         self.timeout = timeout
+        if host is None:
+            # A function URL routes by its Host: anything else never reaches it.
+            host = PROBE_HOST if _is_local(parts.hostname) else parts.netloc
         self.host = host
 
     def request(self, method: str, path: str, body: bytes | None = None,
@@ -301,36 +327,53 @@ PROBES = [
 ]
 
 
-def wait_for_first_answer(c: Client, wait: float) -> float | None:
-    """Seconds until the server first answers anything at all; None if it never does."""
+def wait_for_first_answer(c: Client, wait: float,
+                          not_ready: frozenset = frozenset()) -> tuple[float | None, float | None]:
+    """(seconds until the server first answers, seconds until its last not-ready answer).
+
+    The first is None if it never answers within `wait`; the second is None if no
+    answer had a status in `not_ready`. An answer with such a status is waited
+    past, as no answer is.
+    """
     start = time.monotonic()
+    last_not_ready = None
     while True:
         try:
-            c.request("GET", READY_PATH)
-            return time.monotonic() - start
+            status, _, _ = c.request("GET", READY_PATH)
         except (OSError, http.client.HTTPException):
-            if time.monotonic() - start >= wait:
-                return None
-            time.sleep(0.25)
+            pass
+        else:
+            if status not in not_ready:
+                return time.monotonic() - start, last_not_ready
+            last_not_ready = time.monotonic() - start
+        if time.monotonic() - start >= wait:
+            return None, last_not_ready
+        time.sleep(0.25)
 
 
-def run(address: str, wait: float = 60.0, timeout: float = 15.0, out=None) -> int:
+def run(address: str, wait: float = 60.0, timeout: float = 15.0, out=None,
+        not_ready=()) -> int:
     out = out or sys.stdout
 
     def say(line: str) -> None:
         print(line, file=out, flush=True)
 
+    not_ready = frozenset(not_ready)
     c = Client(address, timeout)
     say(f"probe: {address} as Host {c.host}")
-    elapsed = wait_for_first_answer(c, wait)
+    elapsed, last_not_ready = wait_for_first_answer(c, wait, not_ready)
     passed = failed = 0
     if elapsed is None:
         say(f"probe: no answer within {wait:g}s")
+        if last_not_ready is not None:
+            say(f"probe: answered {_statuses(not_ready)} until {last_not_ready:.2f}s")
         for name, _ in PROBES:
             say(f"FAIL  {name}: the server never answered")
             failed += 1
     else:
         say(f"probe: first answer after {elapsed:.2f}s")
+        if last_not_ready is not None:
+            say(f"probe: answered {_statuses(not_ready)} until {last_not_ready:.2f}s")
         for name, fn in PROBES:
             try:
                 detail = fn(c)
@@ -347,15 +390,109 @@ def run(address: str, wait: float = 60.0, timeout: float = 15.0, out=None) -> in
     return 0 if failed == 0 else 1
 
 
+def _statuses(statuses) -> str:
+    return " or ".join(str(s) for s in sorted(statuses))
+
+
+# ---- the comparison (decision 15) -----------------------------------------
+
+def _canonical(obj) -> str:
+    return json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=False)
+
+
+def tools_by_name(tools: list) -> dict:
+    """{name: tool}; a list that is not one tool per name is refused."""
+    found = {}
+    for t in tools:
+        if not isinstance(t, dict) or not t.get("name"):
+            raise ProbeError(f"a tool has no name: {json.dumps(t)[:120]}")
+        if t["name"] in found:
+            raise ProbeError(f"tool {t['name']} is listed twice")
+        found[t["name"]] = t
+    return found
+
+
+def tool_differences(a: list, b: list, a_label: str = "a", b_label: str = "b") -> list:
+    """Lines naming every difference in name, description and inputSchema; [] if none.
+
+    Nothing else a tool carries is compared (decision 15 names these three).
+    """
+    ta, tb = tools_by_name(a), tools_by_name(b)
+    lines = []
+    for name in sorted(set(ta) - set(tb)):
+        lines.append(f"only at {a_label}: {name}")
+    for name in sorted(set(tb) - set(ta)):
+        lines.append(f"only at {b_label}: {name}")
+    for name in sorted(set(ta) & set(tb)):
+        for field in ("description", "inputSchema"):
+            va, vb = ta[name].get(field), tb[name].get(field)
+            if _canonical(va) == _canonical(vb):
+                continue
+            lines.append(f"{name}: {field} differs")
+            diff = difflib.unified_diff(
+                _canonical(va).splitlines(), _canonical(vb).splitlines(),
+                fromfile=a_label, tofile=b_label, lineterm="", n=2)
+            lines.extend("    " + d for d in diff)
+    return lines
+
+
+def compare(a_address: str, b_address: str, wait: float = 60.0, timeout: float = 15.0,
+            out=None, not_ready=()) -> int:
+    """0 when both answer tools/list with the same tools, 1 when they differ, 2 when one cannot be read."""
+    out = out or sys.stdout
+
+    def say(line: str) -> None:
+        print(line, file=out, flush=True)
+
+    not_ready = frozenset(not_ready)
+    listed = []
+    for label, address in (("a", a_address), ("b", b_address)):
+        c = Client(address, timeout)
+        say(f"tools/list: {label} is {address} as Host {c.host}")
+        elapsed, _ = wait_for_first_answer(c, wait, not_ready)
+        if elapsed is None:
+            say(f"tools/list: {label} never answered within {wait:g}s")
+            say("tools/list: not compared")
+            return 2
+        try:
+            tools = c.tools()
+            tools_by_name(tools)
+        except (ProbeError, OSError, http.client.HTTPException) as e:
+            say(f"tools/list: {label} could not be read: {e}")
+            say("tools/list: not compared")
+            return 2
+        listed.append(tools)
+        say(f"tools/list: {label} lists {len(tools)} tools")
+    diffs = tool_differences(listed[0], listed[1])
+    for line in diffs:
+        say(line)
+    if diffs:
+        say("tools/list: differs")
+        return 1
+    say(f"tools/list: the same ({len(listed[0])} tools)")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Probe a running rnv-color-mcp image.")
-    ap.add_argument("address", help="the server's root, e.g. http://localhost:7860")
+    ap.add_argument("address", nargs="?",
+                    help="the server's root, e.g. http://localhost:7860")
+    ap.add_argument("--compare-tools", nargs=2, metavar=("A", "B"),
+                    help="compare tools/list from two servers' roots instead of probing one")
     ap.add_argument("--wait", type=float, default=60.0,
                     help="seconds to wait for the first answer (default 60)")
     ap.add_argument("--timeout", type=float, default=15.0,
                     help="seconds per request (default 15)")
+    ap.add_argument("--not-ready-status", type=int, action="append", default=[],
+                    metavar="STATUS",
+                    help="a status that counts as not answered yet while waiting (repeatable)")
     args = ap.parse_args(argv)
-    return run(args.address, args.wait, args.timeout)
+    if (args.address is None) == (args.compare_tools is None):
+        ap.error("give either an address or --compare-tools A B")
+    if args.compare_tools:
+        return compare(*args.compare_tools, wait=args.wait, timeout=args.timeout,
+                       not_ready=args.not_ready_status)
+    return run(args.address, args.wait, args.timeout, not_ready=args.not_ready_status)
 
 
 if __name__ == "__main__":

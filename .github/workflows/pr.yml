@@ -101,15 +101,15 @@ jobs:
       run:
         shell: bash
     env:
-      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
-      AWS_ROLE_ARN: ${{ vars.AWS_PLAN_ROLE_ARN }}
+      TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+      AWS_ROLE_ARN: ${{ secrets.AWS_PLAN_ROLE_ARN }}
       AWS_ROLE_SESSION_NAME: pr-${{ github.run_id }}
     steps:
       - name: Keep the account's number and the bucket's name out of the log
         run: |
           set -euo pipefail
-          [ -n "$TF_STATE_BUCKET" ] || { echo "repository variable TF_STATE_BUCKET is not set" >&2; exit 1; }
-          [ -n "$AWS_ROLE_ARN" ] || { echo "repository variable AWS_PLAN_ROLE_ARN is not set" >&2; exit 1; }
+          [ -n "$TF_STATE_BUCKET" ] || { echo "repository secret TF_STATE_BUCKET is not set" >&2; exit 1; }
+          [ -n "$AWS_ROLE_ARN" ] || { echo "repository secret AWS_PLAN_ROLE_ARN is not set" >&2; exit 1; }
           account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
           [[ "$account" =~ ^[0-9]{12}$ ]] || { echo "AWS_PLAN_ROLE_ARN is not a role ARN" >&2; exit 1; }
           echo "::add-mask::$account"

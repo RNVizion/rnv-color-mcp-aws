@@ -16,7 +16,7 @@ terraform {
 
   # Partial: the bucket is given at `init` (-backend-config="bucket=..."), from
   # `terraform output -raw state_bucket` in CloudShell and from the repository
-  # variable TF_STATE_BUCKET in CI. Its name is never written in a file (D1).
+  # secret TF_STATE_BUCKET in CI. Its name is never written in a file (D1).
   backend "s3" {
     key          = "bootstrap/terraform.tfstate"
     region       = "us-east-2"

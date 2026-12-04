@@ -107,11 +107,11 @@ terraform output
 
 The override file (`*_override.tf`, never committed) makes the first apply keep its state locally, since the bucket does not exist yet; `-migrate-state` then moves it into the bucket. The second `plan` must end *No changes*, and `list-users` must print `[]`: the account has no user that could hold an access key.
 
-### The repository variables
+### The repository secrets
 
-Copied from `terraform output` in CloudShell straight into GitHub's repository variables (Settings, Secrets and variables, Actions, Variables), never into a file: an ARN carries the account's number.
+Copied from `terraform output` in CloudShell straight into GitHub's repository secrets (Settings, Secrets and variables, Actions, Secrets), never into a file: an ARN carries the account's number. They are secrets, not variables, so GitHub masks them wherever they would reach a log, and no one can read them back from the settings page. The workflows also mask the account's number cut from each ARN, and the registry's host made from it. A repository variable of the same name is not read; delete it once the secret is set.
 
-| Variable | From `terraform output` |
+| Secret | From `terraform output` |
 |---|---|
 | `TF_STATE_BUCKET` | `state_bucket` |
 | `AWS_PLAN_ROLE_ARN` | `plan_role_arn` |

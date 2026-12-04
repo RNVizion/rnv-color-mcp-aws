@@ -12,7 +12,7 @@ terraform {
   }
 
   # Partial: the bucket is given at `init` (-backend-config="bucket=..."), from
-  # the repository variable TF_STATE_BUCKET. Its name is never written in a file.
+  # the repository secret TF_STATE_BUCKET. Its name is never written in a file.
   backend "s3" {
     key          = "stack/terraform.tfstate"
     region       = "us-east-2"

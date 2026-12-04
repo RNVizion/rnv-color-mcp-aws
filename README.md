@@ -14,7 +14,7 @@ This repository holds no server code. It builds `rnv-color-mcp` at the commit in
 | `scripts/test_probe.py` | The probe's tests, run against a stand-in server, showing that each probe can fail |
 | `.github/workflows/image.yml` | Runs on every pull request and every push to `main`: builds the image, runs it as Lambda would, tests the probe and probes the image |
 | `bootstrap/` | The one configuration applied by hand: the state bucket, GitHub's OIDC provider, the plan, deploy and function roles, and the ECR repository. See *Bootstrap, once* |
-| `.github/workflows/pr.yml` | Runs on every pull request: `terraform fmt`, `init` and `validate` with no AWS access (`terraform`), then `terraform plan` of `bootstrap` and `stack` with the plan role over OIDC, no key stored anywhere (`plan`) |
+| `.github/workflows/pr.yml` | Runs on every pull request: `terraform fmt`, `init` and `validate` with no AWS access (`terraform`), then `terraform plan` of `bootstrap` and `stack` with the plan role over OIDC, no key stored anywhere (`plan`). `plan` runs only for a pull request from a branch of this repository that its owner opened and pushed; any other fails at its first step and says why |
 | `stack/` | The service: the Lambda function, its function URL, the URL's two permissions and its log group. See *The service* |
 | `.github/workflows/deploy.yml` | Runs on every push to `main`: builds and probes the image, pushes it, applies `stack/` with the deploy role, probes the live URL and plans again |
 | `scripts/image_tag.sh` | Prints the image's tag: what it was built from |
@@ -134,12 +134,13 @@ A merge to `main` runs `deploy.yml`. It runs one deploy at a time and never canc
 
 1. clones `rnv-color-mcp` at the commit in `app/PIN`, builds the image, runs it read-only as Lambda would, and probes it. If any probe fails, nothing reaches AWS;
 2. names the image by what it was built from, `<the pin's first 12>-<the Dockerfile's SHA-256, its first 12>` (`scripts/image_tag.sh`). If ECR already holds that tag, the image is not pushed again: tags are immutable, so that tag is already this pin and this Dockerfile. Otherwise it pushes the tag. Either way it deploys **the digest ECR reports for the tag**;
-3. applies `stack/` with the deploy role;
-4. runs `scripts/probe.py` against the function URL. It waits past a 403 while a new URL's permissions take effect;
-5. runs the deployed digest locally and compares its `tools/list` with the URL's: names, descriptions and input schemas. Any difference fails the run;
-6. plans `stack/` again, which must show no changes.
+3. pulls that digest from ECR, runs it read-only as Lambda would, and probes it. The tag binds the pin and the Dockerfile, not the bytes they build, so the digest is probed itself whether or not this run pushed it. If any probe fails, nothing is applied;
+4. applies `stack/` with the deploy role;
+5. runs `scripts/probe.py` against the function URL. It waits past a 403 while a new URL's permissions take effect;
+6. compares the `tools/list` of the digest running locally with the URL's: names, descriptions and input schemas. Any difference fails the run;
+7. plans `stack/` again, which must show no changes.
 
-On a pull request, `pr.yml` plans `stack/` against the image the merge would deploy. If ECR holds this commit's tag, it plans against that image. If not (a new pin or a new Dockerfile), it plans against the image deployed now. Before the first deploy, it plans against the tag the merge will push. The plan's summary says which of the three it used.
+On a pull request, `pr.yml` plans `stack/` against the image the merge would deploy. If ECR holds this commit's tag, it plans against that image. If not (a new pin or a new Dockerfile), it plans against the image deployed now. Before the first deploy, it plans against the tag the merge will push. The plan's summary says which of the three it used. The plan role reads the state, and the plan runs the pull request's own Terraform, so `plan` runs only for the owner's own pull request from a branch here (above).
 
 ### How to read the deploy run
 
@@ -150,16 +151,23 @@ Open the newest run of `deploy.yml` on `main`. Its summary is a table:
 | Image tag | the tag above |
 | Probe, the image built here, before AWS | `probe: 8 passed, 0 failed` |
 | Digest deployed | `sha256:...`, and whether this run pushed it |
+| Probe, the digest to deploy, before the apply | `probe: 8 passed, 0 failed` |
 | Apply | `applied` |
-| Function URL | the URL |
+| Function URL | *not written here*, and where to read it |
 | Probe, function URL | `probe: 8 passed, 0 failed` |
 | First answer, function URL | `first answer after N.NNs`: the cold start, the first request after a deploy |
 | tools/list, URL and image | `the same (N tools)` |
 | Second plan | `No changes. Your infrastructure matches the configuration.` |
 
-Under the table are the apply's and the second plan's output, with the account's number and the state bucket's name replaced by `<account>` and `<state-bucket>`. The digest, the tag and the URL carry neither.
+Under the table are the apply's and the second plan's output, with the account's number, the state bucket's name and the URL's id replaced by `<account>`, `<state-bucket>` and `<url-id>`. The digest and the tag carry none of them.
 
-**The function URL is not written in this repository** and appears on no public page. It is in the deploy run's summary, and the deployment's own record holds it.
+**The function URL is not written in this repository, nor in any run's log or summary.** The stack's output is sensitive, so Terraform prints `(sensitive value)`; the workflows read it from the state and mask it before anything can print it, so the log shows `***` where it would be. Read it in CloudShell:
+
+```bash
+aws lambda get-function-url-config --function-name rnv-color-mcp-aws --region us-east-2 --query FunctionUrl --output text
+```
+
+The deployment's own record holds it.
 
 ## Decisions
 

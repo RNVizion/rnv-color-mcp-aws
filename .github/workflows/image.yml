@@ -25,6 +25,9 @@ jobs:
     env:
       RNV_COLOR_MCP_URL: https://github.com/RNVizion/rnv-color-mcp.git
       IMAGE: rnv-color-mcp-aws:probe
+      # The image the probe and its tests run in (Python 3.13, the standard
+      # library alone). Codex #4: to be pinned by a reviewed digest.
+      PROBE_RUNNER: python:3.13-slim
     steps:
       - name: Clone this repository at the commit under test
         env:
@@ -53,7 +56,7 @@ jobs:
           echo "rnv-color-mcp at $head"
 
       - name: Test the probe (Python 3.13)
-        run: docker run --rm -v "$PWD/aws/scripts:/scripts:ro" python:3.13-slim python /scripts/test_probe.py
+        run: docker run --rm -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" python /scripts/test_probe.py
 
       - name: Build the image
         run: docker build -t "$IMAGE" -f aws/app/Dockerfile src
@@ -62,7 +65,7 @@ jobs:
         run: docker run -d --name rnvprobe --read-only --tmpfs /tmp --user 993:990 -p 7860:7860 "$IMAGE"
 
       - name: Probe it (Python 3.13)
-        run: docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" python:3.13-slim python /scripts/probe.py http://localhost:7860
+        run: docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" python /scripts/probe.py http://localhost:7860
 
       - name: Server log
         if: always()

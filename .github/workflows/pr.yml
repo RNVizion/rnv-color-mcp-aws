@@ -91,6 +91,14 @@ jobs:
           done
 
   # plan, with the plan role: the only job that may ask GitHub for an OIDC token.
+  #
+  # Codex #3: this job runs the pull request's own code (its Terraform, its
+  # provider lock, scripts/image_tag.sh) holding the plan role, which reads the
+  # stack's and bootstrap's state. So it plans only a pull request from a branch
+  # of this repository, opened by the repository's owner, whose run the owner
+  # caused; any other fails at its first step, before a secret or a token is
+  # touched, and says why. The terraform job above checks every pull request
+  # with no credentials at all.
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -105,6 +113,24 @@ jobs:
       AWS_ROLE_ARN: ${{ secrets.AWS_PLAN_ROLE_ARN }}
       AWS_ROLE_SESSION_NAME: pr-${{ github.run_id }}
     steps:
+      - name: Plan only the owner's own pull request, from this repository
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          why=""
+          [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ] || why="its branch is not in this repository"
+          [ "$PR_AUTHOR" = "$OWNER" ] || why="${why:+$why; }it was opened by $PR_AUTHOR, not $OWNER"
+          [ "$ACTOR" = "$OWNER" ] || why="${why:+$why; }this run was caused by $ACTOR, not $OWNER"
+          if [ -n "$why" ]; then
+            echo "not planned with AWS: $why. fmt and validate (the terraform job) still check it." >&2
+            echo "**Not planned with AWS:** $why. The \`terraform\` job checks it with no credentials." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
       - name: Keep the account's number and the bucket's name out of the log
         run: |
           set -euo pipefail
@@ -194,11 +220,22 @@ jobs:
               cat "$RUNNER_TEMP/ecr.err" >&2; return 1
             fi
           }
+          url_id=""
           for d in $TF_DIRS; do
             echo "::group::$d"
             terraform -chdir="$d" init -backend-config="bucket=$TF_STATE_BUCKET"
             vars=(); image_note=""
             if [ "$d" = stack ]; then
+              # Codex #5: the deployed function URL, read from the state and masked
+              # before the plan runs, and taken out of the summary by hand. The
+              # output is sensitive, so a plan does not print it; this is for
+              # anything that would.
+              url=$(terraform -chdir=stack output -json | jq -r '.function_url.value // empty')
+              if [[ "$url" =~ ^https://([a-z0-9]+)\. ]]; then
+                url_id=${BASH_REMATCH[1]}
+                echo "::add-mask::$url_id"
+                echo "::add-mask::$url"
+              fi
               stack_image
               vars=(-var "image=$image")
               echo "$image_note"
@@ -208,13 +245,14 @@ jobs:
             rc=$?
             set -e
             echo "::endgroup::"
-            # The summary is not masked as the log is: the number and the name are
-            # taken out by hand.
+            # The summary is not masked as the log is: the number, the name and the
+            # URL's id are taken out by hand.
             {
               echo "### terraform plan: \`$d\`"
               if [ -n "$image_note" ]; then echo; echo "$image_note"; echo; fi
               echo '```'
-              sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g" "$RUNNER_TEMP/plan-$d.txt"
+              sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g" \
+                  ${url_id:+-e "s/$url_id/<url-id>/g"} "$RUNNER_TEMP/plan-$d.txt"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
             cat "$RUNNER_TEMP/plan-$d.txt"

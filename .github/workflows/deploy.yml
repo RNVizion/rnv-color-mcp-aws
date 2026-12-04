@@ -39,6 +39,9 @@ env:
   RNV_COLOR_MCP_URL: https://github.com/RNVizion/rnv-color-mcp.git
   REPOSITORY_NAME: rnv-color-mcp-aws
   IMAGE: rnv-color-mcp-aws:build
+  # The image the probe and its tests run in (Python 3.13, the standard library
+  # alone). Codex #4: to be pinned by a reviewed digest.
+  PROBE_RUNNER: python:3.13-slim
 
 jobs:
   # The one job, and the only one here that may ask GitHub for an OIDC token.
@@ -103,7 +106,7 @@ jobs:
           echo "| Image tag | \`$tag\` |" >> "$RUNNER_TEMP/rows.md"
 
       - name: Test the probe (Python 3.13)
-        run: docker run --rm -v "$PWD/aws/scripts:/scripts:ro" python:3.13-slim python /scripts/test_probe.py
+        run: docker run --rm -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" python /scripts/test_probe.py
 
       # A single-platform manifest with no attestations: Lambda takes a Docker v2
       # schema 2 or OCI image of one architecture, never an index of several.
@@ -118,7 +121,7 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" python:3.13-slim \
+          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
             python /scripts/probe.py http://localhost:7860 > "$RUNNER_TEMP/probe-local.txt" 2>&1
           rc=$?
           set -e
@@ -199,6 +202,27 @@ jobs:
           echo "$TAG is $digest, $how"
           echo "| Digest deployed | \`$digest\` ($how) |" >> "$RUNNER_TEMP/rows.md"
 
+      # Codex #1: the tag binds the pin and the Dockerfile's bytes, not the image
+      # they build, so a tag ECR already holds is not proved to be the image
+      # probed above. The digest to be applied is pulled from ECR, run as Lambda
+      # would run it, and probed in full here; nothing is applied unless it
+      # passes. The same container is what the function URL is compared with
+      # after the apply.
+      - name: Run the digest to deploy, from ECR, as Lambda would
+        run: docker run -d --name rnvdeployed --read-only --tmpfs /tmp --user 993:990 -p 7861:7860 "$REGISTRY/$REPOSITORY_NAME@$DIGEST"
+
+      - name: Probe the digest to deploy, locally, before the apply
+        run: |
+          set -euo pipefail
+          set +e
+          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
+            python /scripts/probe.py http://localhost:7861 > "$RUNNER_TEMP/probe-digest.txt" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/probe-digest.txt"
+          echo "| Probe, the digest to deploy, before the apply | $(tail -n 1 "$RUNNER_TEMP/probe-digest.txt") |" >> "$RUNNER_TEMP/rows.md"
+          exit "$rc"
+
       - name: Apply the stack, by digest
         working-directory: aws
         run: |
@@ -212,9 +236,22 @@ jobs:
           terraform -chdir=stack apply -auto-approve -no-color -var "image=$DIGEST" > "$RUNNER_TEMP/apply.txt" 2>&1
           rc=$?
           set -e
+          # Codex #5: the function URL is masked before anything here can print it.
+          # The stack's output is sensitive, so the apply prints none; it is read
+          # from the state and masked, whole and by its host, before the apply's
+          # text reaches the log.
+          url=""
+          if [ "$rc" -eq 0 ]; then
+            url=$(terraform -chdir=stack output -raw function_url)
+            [[ "$url" =~ ^https://([a-z0-9]+)\.lambda-url\.us-east-2\.on\.aws/$ ]] || { echo "the stack's function_url is not a function URL" >&2; exit 1; }
+            url_id=${BASH_REMATCH[1]}
+            echo "::add-mask::$url_id"
+            echo "::add-mask::$url"
+            redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g" -e "s/$url_id/<url-id>/g"; }
+          fi
           cat "$RUNNER_TEMP/apply.txt"
-          # The summary is not masked as the log is: the number and the name are
-          # taken out by hand.
+          # The summary is not masked as the log is: the number, the name and the
+          # URL's id are taken out by hand.
           echo "| Apply | $([ "$rc" -eq 0 ] && echo "applied" || echo "**failed** ($rc)") |" >> "$RUNNER_TEMP/rows.md"
           {
             echo "<details><summary>terraform apply: <code>stack</code></summary>"
@@ -226,10 +263,8 @@ jobs:
             echo
           } >> "$RUNNER_TEMP/details.md"
           [ "$rc" -eq 0 ] || exit "$rc"
-          url=$(terraform -chdir=stack output -raw function_url)
-          [[ "$url" =~ ^https://[a-z0-9]+\.lambda-url\.us-east-2\.on\.aws/$ ]] || { echo "not a function URL: $url" >&2; exit 1; }
           echo "FUNCTION_URL=$url" >> "$GITHUB_ENV"
-          echo "| Function URL | $url |" >> "$RUNNER_TEMP/rows.md"
+          echo "| Function URL | not written here (D8): \`aws lambda get-function-url-config --function-name rnv-color-mcp-aws\` in CloudShell |" >> "$RUNNER_TEMP/rows.md"
 
       # Decision 15, live. A new URL can answer 403 until its permissions take
       # effect: that is waited past, and said if it happened. The first answer's
@@ -238,7 +273,7 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          docker run --rm -v "$PWD/aws/scripts:/scripts:ro" python:3.13-slim \
+          docker run --rm -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
             python /scripts/probe.py "$FUNCTION_URL" --wait 120 --timeout 40 --not-ready-status 403 \
             > "$RUNNER_TEMP/probe-live.txt" 2>&1
           rc=$?
@@ -253,15 +288,11 @@ jobs:
           } >> "$RUNNER_TEMP/rows.md"
           exit "$rc"
 
-      # The deployed digest, run here as Lambda would run it, against the URL.
-      - name: Run the deployed digest locally
-        run: docker run -d --name rnvdeployed --read-only --tmpfs /tmp --user 993:990 -p 7861:7860 "$REGISTRY/$REPOSITORY_NAME@$DIGEST"
-
       - name: tools/list, the function URL against the deployed digest run locally
         run: |
           set -euo pipefail
           set +e
-          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" python:3.13-slim \
+          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
             python /scripts/probe.py --compare-tools http://localhost:7861 "$FUNCTION_URL" \
             > "$RUNNER_TEMP/compare.txt" 2>&1
           rc=$?
@@ -275,7 +306,8 @@ jobs:
         run: |
           set -euo pipefail
           account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
-          redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g"; }
+          url_id=$(sed -E 's|^https://([a-z0-9]+)\..*$|\1|' <<<"$FUNCTION_URL")
+          redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g" -e "s/$url_id/<url-id>/g"; }
           set +e
           terraform -chdir=stack plan -detailed-exitcode -no-color -var "image=$DIGEST" > "$RUNNER_TEMP/replan.txt" 2>&1
           rc=$?
@@ -312,8 +344,9 @@ jobs:
           docker logout "${REGISTRY:-}" || true
           rm -f "$RUNNER_TEMP/aws-web-identity-token"
 
-      # Every row was written without the account's number or the bucket's name:
-      # digests, the tag, the URL and the probes' own lines carry neither.
+      # Every row was written without the account's number, the bucket's name or
+      # the function URL: digests, the tag and the probes' counting lines carry
+      # none of them.
       - name: Summary
         if: always()
         run: |

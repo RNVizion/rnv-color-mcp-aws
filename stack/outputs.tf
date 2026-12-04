@@ -1,9 +1,12 @@
 # A function URL carries no account number. It is still written nowhere in this
-# repository (D8): deploy.yml puts it in its run's summary, and only there.
+# repository, nor in a run's log or summary (D8, Codex #5): the output is
+# sensitive, so plan and apply print "(sensitive value)", and deploy.yml reads it
+# with `terraform output -raw` and masks it before anything can print it.
 
 output "function_url" {
   description = "The function URL"
   value       = aws_lambda_function_url.app.function_url
+  sensitive   = true
 }
 
 output "image_digest" {

@@ -10,11 +10,14 @@ This repository holds no server code. It builds `rnv-color-mcp` at the commit in
 |---|---|
 | `app/Dockerfile` | The image: `python:3.13-slim`, the Lambda Web Adapter 1.1.0, `rnv-color-mcp` installed as root from the build context, and stateless JSON-response HTTP with palettes in `/tmp` |
 | `app/PIN` | The `rnv-color-mcp` commit the image is built from |
-| `scripts/probe.py` | Probes a running image from outside, using the standard library only. Prints one line per probe and ends with `probe: N passed, M failed` |
+| `scripts/probe.py` | Probes a running image from outside, using the standard library only. Prints one line per probe and ends with `probe: N passed, M failed`. With `--compare-tools A B` it compares two servers' `tools/list` instead |
 | `scripts/test_probe.py` | The probe's tests, run against a stand-in server, showing that each probe can fail |
 | `.github/workflows/image.yml` | Runs on every pull request and every push to `main`: builds the image, runs it as Lambda would, tests the probe and probes the image |
 | `bootstrap/` | The one configuration applied by hand: the state bucket, GitHub's OIDC provider, the plan, deploy and function roles, and the ECR repository. See *Bootstrap, once* |
-| `.github/workflows/pr.yml` | Runs on every pull request: `terraform fmt`, `init` and `validate` with no AWS access (`terraform`), then `terraform plan` with the plan role over OIDC, no key stored anywhere (`plan`) |
+| `.github/workflows/pr.yml` | Runs on every pull request: `terraform fmt`, `init` and `validate` with no AWS access (`terraform`), then `terraform plan` of `bootstrap` and `stack` with the plan role over OIDC, no key stored anywhere (`plan`). `plan` runs only for a pull request from a branch of this repository that its owner opened and pushed; any other fails at its first step and says why |
+| `stack/` | The service: the Lambda function, its function URL, the URL's two permissions and its log group. See *The service* |
+| `.github/workflows/deploy.yml` | Runs on every push to `main`: builds and probes the image, pushes it, applies `stack/` with the deploy role, probes the live URL and plans again |
+| `scripts/image_tag.sh` | Prints the image's tag: what it was built from |
 
 ## Build and probe it locally
 
@@ -104,15 +107,67 @@ terraform output
 
 The override file (`*_override.tf`, never committed) makes the first apply keep its state locally, since the bucket does not exist yet; `-migrate-state` then moves it into the bucket. The second `plan` must end *No changes*, and `list-users` must print `[]`: the account has no user that could hold an access key.
 
-### The repository variables
+### The repository secrets
 
-Copied from `terraform output` in CloudShell straight into GitHub's repository variables (Settings, Secrets and variables, Actions, Variables), never into a file: an ARN carries the account's number.
+Copied from `terraform output` in CloudShell straight into GitHub's repository secrets (Settings, Secrets and variables, Actions, Secrets), never into a file: an ARN carries the account's number. They are secrets, not variables, so GitHub masks them wherever they would reach a log, and no one can read them back from the settings page. The workflows also mask the account's number cut from each ARN, and the registry's host made from it. A repository variable of the same name is not read; delete it once the secret is set.
 
-| Variable | From `terraform output` |
+| Secret | From `terraform output` |
 |---|---|
 | `TF_STATE_BUCKET` | `state_bucket` |
 | `AWS_PLAN_ROLE_ARN` | `plan_role_arn` |
 | `AWS_DEPLOY_ROLE_ARN` | `deploy_role_arn` |
+
+## The service
+
+`stack/` makes, in us-east-2:
+
+- **the function** `rnv-color-mcp-aws`: the image from ECR **by digest**, `x86_64`, 1024 MB, a 30-second timeout, run as the role `rnv-color-mcp-aws-fn` (made by bootstrap, read here by name), with the same environment the image sets (stateless JSON-response HTTP, palettes in `/tmp`, port 7860, the adapter's readiness path). No reserved concurrency: the account's limit of 10 leaves none to reserve;
+- **its function URL**, auth `NONE`, buffered;
+- **the two permissions** a new function URL needs, or callers get 403: anyone may call the URL while its auth type is `NONE`, and anyone may invoke the function **only through the URL**;
+- **its log group** `/aws/lambda/rnv-color-mcp-aws`, kept 14 days, made before the function so Lambda never makes it.
+
+Its state is `stack/terraform.tfstate` in the state bucket, locked while it changes. It takes one variable, `image`: the digest the function runs. The workflows give it, and it is never written in a file.
+
+### How a merge deploys it
+
+A merge to `main` runs `deploy.yml`. It runs one deploy at a time and never cancels one that is in progress. The run:
+
+1. clones `rnv-color-mcp` at the commit in `app/PIN`, builds the image, runs it read-only as Lambda would, and probes it. If any probe fails, nothing reaches AWS;
+2. names the image by what it was built from, `<the pin's first 12>-<the Dockerfile's SHA-256, its first 12>` (`scripts/image_tag.sh`). If ECR already holds that tag, the image is not pushed again: tags are immutable, so that tag is already this pin and this Dockerfile. Otherwise it pushes the tag. Either way it deploys **the digest ECR reports for the tag**;
+3. pulls that digest from ECR, runs it read-only as Lambda would, and probes it. The tag binds the pin and the Dockerfile, not the bytes they build, so the digest is probed itself whether or not this run pushed it. If any probe fails, nothing is applied;
+4. applies `stack/` with the deploy role;
+5. runs `scripts/probe.py` against the function URL. It waits past a 403 while a new URL's permissions take effect;
+6. compares the `tools/list` of the digest running locally with the URL's: names, descriptions and input schemas. Any difference fails the run;
+7. plans `stack/` again, which must show no changes.
+
+On a pull request, `pr.yml` plans `stack/` against the image the merge would deploy. If ECR holds this commit's tag, it plans against that image. If not (a new pin or a new Dockerfile), it plans against the image deployed now. Before the first deploy, it plans against the tag the merge will push. The plan's summary says which of the three it used. The plan role reads the state, and the plan runs the pull request's own Terraform, so `plan` runs only for the owner's own pull request from a branch here (above).
+
+### How to read the deploy run
+
+Open the newest run of `deploy.yml` on `main`. Its summary is a table:
+
+| Row | What it should say |
+|---|---|
+| Image tag | the tag above |
+| Probe, the image built here, before AWS | `probe: 8 passed, 0 failed` |
+| Digest deployed | `sha256:...`, and whether this run pushed it |
+| Probe, the digest to deploy, before the apply | `probe: 8 passed, 0 failed` |
+| Apply | `applied` |
+| Function URL | *not written here*, and where to read it |
+| Probe, function URL | `probe: 8 passed, 0 failed` |
+| First answer, function URL | `first answer after N.NNs`: the cold start, the first request after a deploy |
+| tools/list, URL and image | `the same (N tools)` |
+| Second plan | `No changes. Your infrastructure matches the configuration.` |
+
+Under the table are the apply's and the second plan's output, with the account's number, the state bucket's name and the URL's id replaced by `<account>`, `<state-bucket>` and `<url-id>`. The digest and the tag carry none of them.
+
+**The function URL is not written in this repository, nor in any run's log or summary.** The stack's output is sensitive, so Terraform prints `(sensitive value)`; the workflows read it from the state and mask it before anything can print it, so the log shows `***` where it would be. Read it in CloudShell:
+
+```bash
+aws lambda get-function-url-config --function-name rnv-color-mcp-aws --region us-east-2 --query FunctionUrl --output text
+```
+
+The deployment's own record holds it.
 
 ## Decisions
 

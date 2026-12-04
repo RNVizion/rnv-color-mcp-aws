@@ -1,0 +1,364 @@
+# Deploy the service on a push to main (D5): build the image at the pin, probe it
+# locally, push it to ECR where its tag is absent, apply the stack with the
+# deploy role and the digest, probe the live function URL, compare its
+# tools/list with the same image run locally, then plan again: no changes.
+#
+# No third-party action at all, as in image.yml and pr.yml: every step is a
+# plain `run:` line with what the runner has (git, docker, curl, jq, gpg and the
+# AWS CLI). Terraform is fetched from HashiCorp and checked against its signed
+# sums. The deploy role is assumed with GitHub's OIDC token written to a file,
+# named to Terraform's AWS provider and to the AWS CLI by AWS_ROLE_ARN and
+# AWS_WEB_IDENTITY_TOKEN_FILE. No key is stored anywhere (decision 9).
+#
+# The deploy role trusts this repository's main alone (bootstrap/iam.tf), and
+# main takes only pull requests.
+
+name: deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One run at a time, and a run in progress is never cancelled: an apply cut off
+# holds the state's lock. (GitHub keeps one pending run per group: a newer push
+# replaces a pending one, which is the newer main, as wanted.)
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: 1.17.2
+  # HashiCorp's release key, primary key fingerprint.
+  HASHICORP_KEY_FPR: C874011F0AB405110D02105534365D9472D7468F
+  AWS_REGION: us-east-2
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  RNV_COLOR_MCP_URL: https://github.com/RNVizion/rnv-color-mcp.git
+  REPOSITORY_NAME: rnv-color-mcp-aws
+  IMAGE: rnv-color-mcp-aws:build
+  # The image the probe and its tests run in (Python 3.13, the standard library
+  # alone). Codex #4: pinned by the digest Chris read with
+  # `docker buildx imagetools inspect python:3.13-slim` on 4 December 2026
+  # (the index's, so docker picks the runner's platform from it); the tag only
+  # names it.
+  PROBE_RUNNER: python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+
+jobs:
+  # The one job, and the only one here that may ask GitHub for an OIDC token.
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+      AWS_ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+      AWS_ROLE_SESSION_NAME: deploy-${{ github.run_id }}
+    steps:
+      - name: Keep the account's number and the bucket's name out of the log
+        run: |
+          set -euo pipefail
+          [ -n "$TF_STATE_BUCKET" ] || { echo "repository secret TF_STATE_BUCKET is not set" >&2; exit 1; }
+          [ -n "$AWS_ROLE_ARN" ] || { echo "repository secret AWS_DEPLOY_ROLE_ARN is not set" >&2; exit 1; }
+          account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
+          [[ "$account" =~ ^[0-9]{12}$ ]] || { echo "AWS_DEPLOY_ROLE_ARN is not a role ARN" >&2; exit 1; }
+          echo "::add-mask::$account"
+          echo "::add-mask::$TF_STATE_BUCKET"
+          echo "::add-mask::$AWS_ROLE_ARN"
+          # The registry's host carries the account's number, so it is masked with it.
+          echo "REGISTRY=$account.dkr.ecr.$AWS_REGION.amazonaws.com" >> "$GITHUB_ENV"
+
+      - name: Clone this repository at the commit under deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init -q aws
+          git -C aws -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C aws checkout -q --detach FETCH_HEAD
+          git -C aws log -1 --format='this repository at %H'
+
+      - name: Clone rnv-color-mcp at app/PIN
+        run: |
+          set -euo pipefail
+          read -r short full < aws/app/PIN || true
+          test -n "$short"
+          # The tag is made from the full commit (D4), so here it is required.
+          [[ "${full:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "app/PIN has no full 40-character commit" >&2; exit 1; }
+          git clone -q --no-checkout "$RNV_COLOR_MCP_URL" src
+          git -C src checkout -q --detach "$short^{commit}"
+          head=$(git -C src rev-parse HEAD)
+          [ "$head" = "$full" ] || { echo "pin $short is $head, app/PIN says $full" >&2; exit 1; }
+          echo "rnv-color-mcp at $head"
+
+      - name: The image's tag (D4)
+        run: |
+          set -euo pipefail
+          tag=$(bash aws/scripts/image_tag.sh aws)
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "tag $tag"
+          echo "| Image tag | \`$tag\` |" >> "$RUNNER_TEMP/rows.md"
+
+      - name: Test the probe (Python 3.13)
+        run: docker run --rm -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" python /scripts/test_probe.py
+
+      # A single-platform manifest with no attestations: Lambda takes a Docker v2
+      # schema 2 or OCI image of one architecture, never an index of several.
+      - name: Build the image
+        run: docker build --provenance=false --sbom=false -t "$IMAGE" -f aws/app/Dockerfile src
+
+      # Decision 16(b): nothing reaches AWS unless the image passes here first.
+      - name: Run it as Lambda would (read-only, /tmp only, a user that owns nothing)
+        run: docker run -d --name rnvbuilt --read-only --tmpfs /tmp --user 993:990 -p 7860:7860 "$IMAGE"
+
+      - name: Probe it locally (Python 3.13)
+        run: |
+          set -euo pipefail
+          set +e
+          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
+            python /scripts/probe.py http://localhost:7860 > "$RUNNER_TEMP/probe-local.txt" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/probe-local.txt"
+          echo "| Probe, the image built here, before AWS | $(tail -n 1 "$RUNNER_TEMP/probe-local.txt") |" >> "$RUNNER_TEMP/rows.md"
+          exit "$rc"
+
+      - name: Server log, and remove the container
+        if: always()
+        run: |
+          docker logs rnvbuilt || true
+          docker rm -f rnvbuilt || true
+
+      - name: Install Terraform, checked against HashiCorp's signed sums
+        run: |
+          set -euo pipefail
+          zip="terraform_${TF_VERSION}_linux_amd64.zip"
+          sums="terraform_${TF_VERSION}_SHA256SUMS"
+          get="$RUNNER_TEMP/tf-get"; bin="$RUNNER_TEMP/tf-bin"
+          mkdir -p "$get" "$bin"; cd "$get"
+          for f in "$zip" "$sums" "$sums.sig"; do
+            curl -fsSLO "https://releases.hashicorp.com/terraform/${TF_VERSION}/$f"
+          done
+          curl -fsSL https://www.hashicorp.com/.well-known/pgp-key.txt -o hashicorp.asc
+          export GNUPGHOME="$get/gnupg"; mkdir -m 700 "$GNUPGHOME"
+          # The key file must hold one primary key, the one named above.
+          fprs=$(gpg --show-keys --with-colons hashicorp.asc | awk -F: '$1=="pub"{p=1;next} p&&$1=="fpr"{print $10;p=0}')
+          [ "$fprs" = "$HASHICORP_KEY_FPR" ] || { echo "unexpected key: $fprs" >&2; exit 1; }
+          gpg --batch --quiet --import hashicorp.asc
+          # VALIDSIG's last field is the primary key's fingerprint.
+          gpg --batch --status-fd 1 --verify "$sums.sig" "$sums" 2>/dev/null \
+            | awk -v k="$HASHICORP_KEY_FPR" '$2=="VALIDSIG" && $NF==k {ok=1} END{exit !ok}' \
+            || { echo "SHA256SUMS signature not valid by $HASHICORP_KEY_FPR" >&2; exit 1; }
+          grep " ${zip}\$" "$sums" | sha256sum -c -
+          unzip -q -o "$zip" terraform -d "$bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/terraform" version
+
+      # Asked for only now, after the image has passed. id-token is the job's
+      # permission, so any step of it could ask: the steps before this one run
+      # git, docker and Terraform's checked download, and the docker build and
+      # containers (where rnv-color-mcp's code and pip run) are given none of the
+      # runner's environment, so they hold no means to ask.
+      - name: GitHub's OIDC token, to a file
+        run: |
+          set -euo pipefail
+          token_file="$RUNNER_TEMP/aws-web-identity-token"
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" \
+            | jq -er .value > "$token_file"
+          chmod 600 "$token_file"
+          echo "AWS_WEB_IDENTITY_TOKEN_FILE=$token_file" >> "$GITHUB_ENV"
+
+      # D4: the tag says what the image was built from, and tags are immutable,
+      # so a tag ECR holds is this pin and this Dockerfile already: it is not
+      # pushed again. Either way the digest deployed is the one ECR reports.
+      - name: Log in to ECR, and push the image where its tag is absent
+        run: |
+          set -euo pipefail
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+          repo="$REGISTRY/$REPOSITORY_NAME"
+          digest_of() {
+            aws ecr describe-images --repository-name "$REPOSITORY_NAME" --image-ids "imageTag=$1" \
+              --query 'imageDetails[0].imageDigest' --output text
+          }
+          if digest=$(digest_of "$TAG" 2>"$RUNNER_TEMP/ecr.err"); then
+            how="already in ECR, not pushed"
+          elif grep -q ImageNotFoundException "$RUNNER_TEMP/ecr.err"; then
+            docker tag "$IMAGE" "$repo:$TAG"
+            docker push "$repo:$TAG"
+            digest=$(digest_of "$TAG")
+            how="pushed by this run"
+          else
+            cat "$RUNNER_TEMP/ecr.err" >&2; exit 1
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "ECR gave no digest for $TAG: $digest" >&2; exit 1; }
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+          echo "$TAG is $digest, $how"
+          echo "| Digest deployed | \`$digest\` ($how) |" >> "$RUNNER_TEMP/rows.md"
+
+      # Codex #1: the tag binds the pin and the Dockerfile's bytes, not the image
+      # they build, so a tag ECR already holds is not proved to be the image
+      # probed above. The digest to be applied is pulled from ECR, run as Lambda
+      # would run it, and probed in full here; nothing is applied unless it
+      # passes. The same container is what the function URL is compared with
+      # after the apply.
+      - name: Run the digest to deploy, from ECR, as Lambda would
+        run: docker run -d --name rnvdeployed --read-only --tmpfs /tmp --user 993:990 -p 7861:7860 "$REGISTRY/$REPOSITORY_NAME@$DIGEST"
+
+      - name: Probe the digest to deploy, locally, before the apply
+        run: |
+          set -euo pipefail
+          set +e
+          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
+            python /scripts/probe.py http://localhost:7861 > "$RUNNER_TEMP/probe-digest.txt" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/probe-digest.txt"
+          echo "| Probe, the digest to deploy, before the apply | $(tail -n 1 "$RUNNER_TEMP/probe-digest.txt") |" >> "$RUNNER_TEMP/rows.md"
+          exit "$rc"
+
+      - name: Apply the stack, by digest
+        working-directory: aws
+        run: |
+          set -euo pipefail
+          account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
+          redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g"; }
+          # The stack accepts a tag for a pull request's plan alone: here, only a digest.
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $DIGEST" >&2; exit 1; }
+          terraform -chdir=stack init -backend-config="bucket=$TF_STATE_BUCKET"
+          set +e
+          terraform -chdir=stack apply -auto-approve -no-color -var "image=$DIGEST" > "$RUNNER_TEMP/apply.txt" 2>&1
+          rc=$?
+          set -e
+          # Codex #5: the function URL is masked before anything here can print it.
+          # The stack's output is sensitive, so the apply prints none; it is read
+          # from the state and masked, whole and by its host, before the apply's
+          # text reaches the log.
+          url=""
+          if [ "$rc" -eq 0 ]; then
+            url=$(terraform -chdir=stack output -raw function_url)
+            [[ "$url" =~ ^https://([a-z0-9]+)\.lambda-url\.us-east-2\.on\.aws/$ ]] || { echo "the stack's function_url is not a function URL" >&2; exit 1; }
+            url_id=${BASH_REMATCH[1]}
+            echo "::add-mask::$url_id"
+            echo "::add-mask::$url"
+            redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g" -e "s/$url_id/<url-id>/g"; }
+          fi
+          cat "$RUNNER_TEMP/apply.txt"
+          # The summary is not masked as the log is: the number, the name and the
+          # URL's id are taken out by hand.
+          echo "| Apply | $([ "$rc" -eq 0 ] && echo "applied" || echo "**failed** ($rc)") |" >> "$RUNNER_TEMP/rows.md"
+          {
+            echo "<details><summary>terraform apply: <code>stack</code></summary>"
+            echo
+            echo '```'
+            redact < "$RUNNER_TEMP/apply.txt"
+            echo '```'
+            echo "</details>"
+            echo
+          } >> "$RUNNER_TEMP/details.md"
+          [ "$rc" -eq 0 ] || exit "$rc"
+          echo "FUNCTION_URL=$url" >> "$GITHUB_ENV"
+          echo "| Function URL | not written here (D8): \`aws lambda get-function-url-config --function-name rnv-color-mcp-aws\` in CloudShell |" >> "$RUNNER_TEMP/rows.md"
+
+      # Decision 15, live. A new URL can answer 403 until its permissions take
+      # effect: that is waited past, and said if it happened. The first answer's
+      # seconds include the cold start (D2).
+      - name: Probe the function URL
+        run: |
+          set -euo pipefail
+          set +e
+          docker run --rm -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
+            python /scripts/probe.py "$FUNCTION_URL" --wait 120 --timeout 40 --not-ready-status 403 \
+            > "$RUNNER_TEMP/probe-live.txt" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/probe-live.txt"
+          {
+            echo "| Probe, function URL | $(tail -n 1 "$RUNNER_TEMP/probe-live.txt") |"
+            echo "| First answer, function URL | $(grep -m1 -E '^probe: (first answer after|no answer within)' "$RUNNER_TEMP/probe-live.txt" | sed 's/^probe: //') |"
+            if grep -q '^probe: answered 403 until' "$RUNNER_TEMP/probe-live.txt"; then
+              echo "| Before it | $(grep -m1 '^probe: answered 403 until' "$RUNNER_TEMP/probe-live.txt" | sed 's/^probe: //') |"
+            fi
+          } >> "$RUNNER_TEMP/rows.md"
+          exit "$rc"
+
+      - name: tools/list, the function URL against the deployed digest run locally
+        run: |
+          set -euo pipefail
+          set +e
+          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
+            python /scripts/probe.py --compare-tools http://localhost:7861 "$FUNCTION_URL" \
+            > "$RUNNER_TEMP/compare.txt" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/compare.txt"
+          echo "| tools/list, URL and image | $(tail -n 1 "$RUNNER_TEMP/compare.txt" | sed 's/^tools\/list: //') |" >> "$RUNNER_TEMP/rows.md"
+          exit "$rc"
+
+      - name: Plan again, which must show no changes
+        working-directory: aws
+        run: |
+          set -euo pipefail
+          account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
+          url_id=$(sed -E 's|^https://([a-z0-9]+)\..*$|\1|' <<<"$FUNCTION_URL")
+          redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g" -e "s/$url_id/<url-id>/g"; }
+          set +e
+          terraform -chdir=stack plan -detailed-exitcode -no-color -var "image=$DIGEST" > "$RUNNER_TEMP/replan.txt" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/replan.txt"
+          last=$(grep -v '^[[:space:]]*$' "$RUNNER_TEMP/replan.txt" | tail -n 1 | redact)
+          # -detailed-exitcode: 0 no changes, 2 changes, anything else an error.
+          case "$rc" in
+            0) verdict="" ;;
+            2) verdict="**changes**: " ;;
+            *) verdict="**failed** ($rc): " ;;
+          esac
+          echo "| Second plan | $verdict$last |" >> "$RUNNER_TEMP/rows.md"
+          {
+            echo "<details><summary>terraform plan, after the apply: <code>stack</code></summary>"
+            echo
+            echo '```'
+            redact < "$RUNNER_TEMP/replan.txt"
+            echo '```'
+            echo "</details>"
+            echo
+          } >> "$RUNNER_TEMP/details.md"
+          [ "$rc" -eq 0 ] || { echo "the plan after the apply is not empty (exit $rc)" >&2; exit 1; }
+
+      - name: Server log of the deployed digest, and remove the container
+        if: always()
+        run: |
+          docker logs rnvdeployed || true
+          docker rm -f rnvdeployed || true
+
+      - name: Log out of ECR, and remove the token
+        if: always()
+        run: |
+          docker logout "${REGISTRY:-}" || true
+          rm -f "$RUNNER_TEMP/aws-web-identity-token"
+
+      # Every row was written without the account's number, the bucket's name or
+      # the function URL: digests, the tag and the probes' counting lines carry
+      # none of them.
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## deploy of $GITHUB_SHA"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            cat "$RUNNER_TEMP/rows.md" 2>/dev/null || true
+            echo
+            cat "$RUNNER_TEMP/details.md" 2>/dev/null || true
+          } >> "$GITHUB_STEP_SUMMARY"

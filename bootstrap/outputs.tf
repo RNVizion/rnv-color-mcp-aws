@@ -1,4 +1,4 @@
-# Copied by hand from CloudShell into GitHub's repository variables (Y10), never
+# Copied by hand from CloudShell into GitHub's repository secrets (Y10), never
 # into a file: an ARN carries the account's number (decision 14).
 
 output "state_bucket" {

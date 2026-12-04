@@ -40,8 +40,11 @@ env:
   REPOSITORY_NAME: rnv-color-mcp-aws
   IMAGE: rnv-color-mcp-aws:build
   # The image the probe and its tests run in (Python 3.13, the standard library
-  # alone). Codex #4: to be pinned by a reviewed digest.
-  PROBE_RUNNER: python:3.13-slim
+  # alone). Codex #4: pinned by the digest Chris read with
+  # `docker buildx imagetools inspect python:3.13-slim` on 4 December 2026
+  # (the index's, so docker picks the runner's platform from it); the tag only
+  # names it.
+  PROBE_RUNNER: python:3.13-slim@sha256:55995204cad597dab4d625d0e998ed2be982d0df9f57308569a78d0f3f006cf8
 
 jobs:
   # The one job, and the only one here that may ask GitHub for an OIDC token.

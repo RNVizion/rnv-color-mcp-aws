@@ -30,7 +30,7 @@ jobs:
       # `docker buildx imagetools inspect python:3.13-slim` on 4 December 2026
       # (the index's, so docker picks the runner's platform from it); the tag only
       # names it.
-      PROBE_RUNNER: python:3.13-slim@sha256:55995204cad597dab4d625d0e998ed2be982d0df9f57308569a78d0f3f006cf8
+      PROBE_RUNNER: python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
     steps:
       - name: Clone this repository at the commit under test
         env:

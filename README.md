@@ -12,9 +12,9 @@ This repository holds no server code. It builds `rnv-color-mcp` at the commit in
 | `app/PIN` | The `rnv-color-mcp` commit the image is built from |
 | `scripts/probe.py` | Probes a running image from outside, using the standard library only. Prints one line per probe and ends with `probe: N passed, M failed`. With `--compare-tools A B` it compares two servers' `tools/list` instead |
 | `scripts/test_probe.py` | The probe's tests, run against a stand-in server, showing that each probe can fail |
-| `.github/workflows/image.yml` | Runs on every pull request and every push to `main`: builds the image, runs it as Lambda would, tests the probe and probes the image |
+| `.github/workflows/image.yml` | Runs on every pull request and every push to `main`: builds the image, runs it as Lambda would, tests the probe and probes the image. Where a pull request moves `app/PIN`, its summary also lists the tools the bump adds, removes and changes (information, not a gate) |
 | `bootstrap/` | The one configuration applied by hand: the state bucket, GitHub's OIDC provider, the plan, deploy and function roles, and the ECR repository. See *Bootstrap, once* |
-| `.github/workflows/pr.yml` | Runs on every pull request: `terraform fmt`, `init` and `validate` with no AWS access (`terraform`), then `terraform plan` of `bootstrap` and `stack` with the plan role over OIDC, no key stored anywhere (`plan`). `plan` runs only for a pull request from a branch of this repository that its owner opened and pushed; any other fails at its first step and says why |
+| `.github/workflows/pr.yml` | Runs on every pull request: `terraform fmt`, `init`, `validate` and `tflint` with no AWS access (`terraform`); `trivy config` in a job with no AWS and no token (`trivy`); then `terraform plan` of `bootstrap` and `stack` with the plan role over OIDC, no key stored anywhere (`plan`). `plan` runs only for a pull request from a branch of this repository that its owner opened and pushed; any other fails at its first step and says why |
 | `stack/` | The service: the Lambda function, its function URL, the URL's two permissions and its log group. See *The service* |
 | `.github/workflows/deploy.yml` | Runs on every push to `main`: builds and probes the image, pushes it, applies `stack/` with the deploy role, probes the live URL and plans again |
 | `scripts/image_tag.sh` | Prints the image's tag: what it was built from |
@@ -171,4 +171,122 @@ The deployment's own record holds it.
 
 ## Decisions
 
-The decisions table comes in Session 4.
+The build plan's decisions as built, and the session that built each. Where what was built differs from what the plan first said, the row says so.
+
+| # | Decision | As built | Session |
+|---|---|---|---|
+| 1 | Where the Terraform lives | This repository, apart from `rnv-color-mcp`: a push to that repository's `main` deploys its Space, so Terraform there would make every infrastructure change a Space deploy | 0 |
+| 3 | The tool | Terraform 1.17.2, fetched from HashiCorp and checked against its signed sums; the AWS provider's versions locked in `.terraform.lock.hcl` | 2 |
+| 4 | Compute | Lambda, from a container image, with the Lambda Web Adapter (1.1.0, by digest), behind a function URL | 1, 3 |
+| 5 | The server's code | Unchanged: `python server.py`, with `FASTMCP_STATELESS_HTTP` and `FASTMCP_JSON_RESPONSE` set in the environment | 1 |
+| 6 | Palettes | In `/tmp`, with no Hugging Face token: every save answers `durable: false` | 1 |
+| 7 | Auth | Off, as on the Space. Turning it on is Session 5, optional | 3 |
+| 8 | Terraform state | One S3 bucket for `bootstrap/` and `stack/`, versioned, private, TLS only, locked with `use_lockfile`. Encrypted with S3's own keys (SSE-S3), not a KMS key: see *trivy's one exception* below | 2 |
+| 9 | CI's access to AWS | GitHub OIDC, no stored key. The plan role is trusted by this repository's pull requests (and plans only the owner's own, from a branch here); the deploy role by `main` alone, protected before the role existed | 2, 3 |
+| 10 | Third-party actions | None in any workflow, which is stricter than the plan's *pinned to a full commit SHA*. `trivy` runs in a job with no `id-token` and no AWS | 2, 4 |
+| 11 | Region | `us-east-2`, not the plan's first `us-east-1` | 2 |
+| 12 | The account | A new account on AWS's free plan | 0 |
+| 13 | The image | Built in CI at the commit in `app/PIN`, tagged by the pin and the Dockerfile, pushed to ECR with immutable tags, deployed by digest; the last 10 images kept | 1, 3 |
+| 14 | The account's details | Repository **secrets**, not variables as the plan first said, and masked in every log | 3 |
+| 15 | What the probe asserts | What the server is, not how many tools it has: the URL's `tools/list` against the same digest run locally; `convert_color("brand gold")` answers `#d2bc93`; `save_palette` answers `durable: false`; requests with no session; three paths' statuses | 1, 3 |
+| 16 | How the pin moves | By a pull request alone (*How to move the pin*). (b) Every pull request builds the image at the pin and probes it as Lambda would run it; (d) a pull request that moves the pin also prints the tools it adds, removes and changes, which is information and not a gate | 3, 4 |
+| 17 | The function's environment | As the image sets it: the two FastMCP settings, palettes in `/tmp`, port 7860, the adapter's readiness path `/.well-known/glama.json`, buffered invoke mode | 1, 3 |
+
+Session 4 added these to the gates:
+
+| What | Where |
+|---|---|
+| `tflint` with its AWS ruleset, after `validate`, in `bootstrap/` and `stack/` | `pr.yml`, the `terraform` job |
+| `trivy config`, failing on a high or critical misconfiguration, with the checks built into the pinned binary | `pr.yml`, the `trivy` job |
+| Each tool and the ruleset at a pinned version, checked against a SHA-256 written in `pr.yml` and against its publisher's checksums file | `pr.yml` |
+| The live probe told the anchor it expects, on a line of its own; every other probe uses `probe.py`'s default | `deploy.yml`, *Probe the function URL* |
+| The function URL written nowhere in this repository: this README says where to read it | here |
+
+**trivy's one exception.** `trivy` reports the state bucket's encryption as AWS-0132 (HIGH): it is encrypted with S3's own keys, not a customer managed KMS key. The bucket holds Terraform state alone, is private, versioned and TLS only, and only the plan and deploy roles reach it. A KMS key would add a key policy, grants to both roles and a monthly charge, and keep out no one who is not kept out now. So it is accepted where it stands: `#trivy:ignore:AWS-0132` above the encryption resource in `bootstrap/state.tf`, with this reason beside it. No other finding is ignored.
+
+## How to move the pin
+
+The pin moves only by a pull request, and a merge deploys it. Move it after a Dependabot security pull request merges on `rnv-color-mcp`: until then, the image here still carries the old lock. ECR's scan on push warns of a known vulnerability in the deployed image, but it gates nothing.
+
+1. On a branch of this repository, write the new commit in `app/PIN` as the line already there is written: its first 7 characters, a space, then all 40.
+2. Open the pull request. **Its body names `rnv-color-mcp`'s phases between the old pin and the new one**, from the Build Runbook's phase list. The service's answers can change at a bump with no version number to show it.
+3. Read its checks:
+   - `image`: the image built at the new pin, run as Lambda would run it, and probed. **This is the gate.** Its summary, under *app/PIN*, lists the tools the bump adds, removes and changes. That list is information only, and it never fails the job.
+   - `pr`'s `plan`: `bootstrap` must say *No changes*. `stack` is planned against the image deployed now, because the new tag is not in ECR yet, and the summary says so.
+4. Merge it. The deploy run builds the image at the new pin, probes it, pushes it, probes the digest, applies, probes the URL, compares the URL's `tools/list` with the digest's, and plans again. Read it as in *How to read the deploy run*.
+
+## How to tear it all down
+
+The stack first, then bootstrap, in AWS CloudShell, region US East (Ohio), with Terraform installed as in *Put Terraform in CloudShell*. The deploy role cannot do this, and no workflow does.
+
+The stack:
+
+```
+export PATH=~/bin:$PATH TF_DATA_DIR=/tmp/tf-stack
+B=<the state bucket, from the repository secret TF_STATE_BUCKET>
+git clone -q https://github.com/RNVizion/rnv-color-mcp-aws && cd rnv-color-mcp-aws/stack
+terraform init -input=false -backend-config="bucket=$B"
+terraform destroy -input=false -var "image=$(terraform output -raw image_digest)"
+```
+
+The plan must **destroy** the function, its URL, its two permissions and its log group, and nothing else. The function URL stops answering.
+
+Then bootstrap. Its state lives in the bucket it destroys, so the state is moved out of the bucket first, then the bucket and the ECR repository are emptied, since neither is destroyed while it holds anything:
+
+```
+export TF_DATA_DIR=/tmp/tf-bootstrap
+cd ../bootstrap
+terraform init -input=false -backend-config="bucket=$B"
+printf 'terraform {\n  backend "local" {}\n}\n' > backend_override.tf
+terraform init -input=false -migrate-state -force-copy
+aws ecr list-images --repository-name rnv-color-mcp-aws --region us-east-2 --query 'imageIds[*]' --output json > images.json
+aws ecr batch-delete-image --repository-name rnv-color-mcp-aws --region us-east-2 --image-ids file://images.json
+aws s3api list-object-versions --bucket "$B" --output json \
+  --query '{Objects: [Versions, DeleteMarkers][][].{Key: Key, VersionId: VersionId}}' > versions.json
+aws s3api delete-objects --bucket "$B" --delete file://versions.json
+terraform destroy -input=false
+```
+
+The plan must **destroy** everything *Bootstrap, once* lists, and nothing else. If ECR holds no image, skip its two lines. Afterwards, delete the three repository secrets. The budget, the root user's MFA and the account stay, because they were never Terraform's.
+
+Do this at the first of AWS's emails before the free plan ends, unless the account is upgraded instead.
+
+## What the pipeline cannot see
+
+The probe after the apply proves that the deployed function serves the image the pipeline built. It does not prove that the pin is the one you meant: that is the bump pull request's plan output, and the ECR digest. Nothing here tests the color engine itself: that is the job of `rnv-color-mcp`'s own test suite.
+
+## The sabotage runs
+
+Four pull requests, each one edit made on GitHub's site, each required to fail at the gate named for it. They show that each gate can fail. The first three are closed unmerged. The fourth is merged so that the live probe is seen failing, then reverted by its own pull request.
+
+Line numbers are as of the merge that brought this list.
+
+### 1. A formatting error: fails at `fmt`
+
+- **Branch:** `sabotage-fmt`
+- **Edit:** `stack/main.tf`, line 82, `  timeout     = 30` becomes `  timeout = 30` (the spaces that align it with `memory_size` removed).
+- **Fails:** `pr / terraform`, at its step **fmt**. The run prints `stack/main.tf` and the diff that would restore the spaces, then exits with code 3. `validate` and `tflint` do not run after it.
+- **Passes:** `pr / trivy`, `pr / plan` (both *No changes*) and `image`.
+
+### 2. A bucket opened to the public: fails at `trivy`
+
+- **Branch:** `sabotage-public-bucket`
+- **Edit:** `bootstrap/state.tf`, line 36, `  block_public_acls       = true` becomes `  block_public_acls       = false`.
+- **Fails:** `pr / trivy`, at its step **trivy config (high and critical fail)**. Its report counts a misconfiguration in `bootstrap/state.tf` and names `AWS-0086 (HIGH)`, the public access block not blocking public ACLs.
+- **Passes:** `pr / terraform` (formatting, `validate` and `tflint` do not judge exposure) and `image`. `pr / plan` passes too, and its `bootstrap` plan shows the block **changed in place**: nothing is applied, because bootstrap changes only by hand.
+
+### 3. A pin that cannot run the Lambda way: fails at the probe, before AWS
+
+- **Branch:** `sabotage-pin`
+- **Edit:** `app/PIN`, line 1, the pin becomes an older commit of `rnv-color-mcp` whose server fails the probe run the Lambda way.
+- **The commit: not named yet.** It must be the newest commit of `rnv-color-mcp` whose image fails `probe.py` when run read-only, with `/tmp` alone writable, as a user that owns nothing. Choosing it means reading `rnv-color-mcp`'s history, which was not available where this list was written. **Until a commit is named here, with the reason it fails, this run is not made.** If no commit fails that way, this run is reported as not made, and nothing is ever committed to `rnv-color-mcp` to make one fail.
+- **Fails:** `image`, at its step **Probe it (Python 3.13)**, with a `FAIL` line for the probe that breaks and a last line `probe: N passed, M failed` with M above 0. A commit whose image does not even build fails one step earlier, at **Build the image**. That is still before AWS, but it is not the gate this run is meant to show.
+- **Passes:** `pr / terraform`, `pr / trivy` and `pr / plan`.
+
+### 4. A wrong expected anchor: passes every check, fails after the apply
+
+- **Branch:** `sabotage-live-probe`
+- **Edit:** `.github/workflows/deploy.yml`, line 286, `            --expect-brand-gold '#d2bc93' \` becomes `            --expect-brand-gold '#d2bc94' \`.
+- **Passes, before the merge:** every check. No check before a merge reads that line: `image` and the deploy run's earlier probes use `probe.py`'s default.
+- **Fails, after the merge:** the deploy run, at its step **Probe the function URL**, with a line beginning `FAIL  convert_color('brand gold'): convert_color('brand gold') did not answer #d2bc94: expected #d2bc94, got #d2bc93`, and the last line `probe: 7 passed, 1 failed`. The apply before it changed nothing: the function is the one already deployed, still answering `#d2bc93`.
+- **Then:** GitHub's **Revert** on the merged pull request, merged in turn. Its deploy run must be green.

@@ -13,6 +13,13 @@ resource "aws_s3_bucket_versioning" "state" {
   }
 }
 
+# Encrypted with S3's own keys (SSE-S3), not a customer managed KMS key, by
+# Chris's choice in Session 4's Y6: the bucket holds Terraform state alone, is
+# private, versioned and TLS-only, and only the plan and deploy roles reach it.
+# A KMS key would add a key policy and grants to both roles, a hand apply of
+# bootstrap and a monthly charge, for no reader it would keep out. The
+# README's decisions table records this exception.
+#trivy:ignore:AWS-0132
 resource "aws_s3_bucket_server_side_encryption_configuration" "state" {
   bucket = aws_s3_bucket.state.id
 

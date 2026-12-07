@@ -17,6 +17,7 @@ expectations shows up as a failing test (3.2.1a).
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -138,6 +139,9 @@ class StandIn(BaseHTTPRequestHandler):
             self._send(400, json.dumps({"jsonrpc": "2.0", "id": "server-error", "error": {
                 "code": -32600, "message": "Bad Request: Missing session ID"}}).encode())
             return
+        if "list_500" in self.faults and method == "tools/list":
+            self._send(500, b'{"detail":"SECRET-IN-BODY"}')
+            return
         answer = self._answer(method, msg.get("params") or {})
         if "error" in answer:
             payload = {"jsonrpc": "2.0", "id": rid, "error": answer["error"]}
@@ -197,6 +201,10 @@ class StandIn(BaseHTTPRequestHandler):
                 return refuse(f"bad arguments {sorted(args)}")
             if args["color"] != "brand gold":
                 return refuse(f"Unknown color {args['color']!r}")
+            if "gold_long" in f:  # Y3's finding 1: the right six digits, then more
+                return ok({"hex": "#d2bc9300"})
+            if "gold_and_another" in f:
+                return ok({"hex": "#d2bc93", "nearest": "#d2bc94"})
             return ok({"hex": "#d2bc94" if "wrong_gold" in f else "#d2bc93"})
         if name == "save_palette":
             if "store_read_only" in f:
@@ -328,7 +336,8 @@ class TestEachProbeCanFail(unittest.TestCase):
 
     def test_convert_color_wrong_answer(self):
         self.check({"wrong_gold"}, "convert_color('brand gold')",
-                   "convert_color('brand gold') did not answer #d2bc93: ")
+                   "convert_color('brand gold') did not answer #d2bc93: "
+                   "expected #d2bc93, got #d2bc94: ")
 
     def test_save_palette_durable(self):
         self.check({"durable_true"}, "save_palette", "durable is True, expected false")
@@ -549,10 +558,149 @@ class TestAsAScript(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertRegex(p.stdout, r"probe: answered 403 until \d+\.\d\ds")
 
+    def test_the_live_probes_line_as_deploy_yml_writes_it(self):
+        with Server() as s:
+            p = self.script(s.address, "--wait", "10", "--expect-brand-gold", "#d2bc93")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        with Server() as s:
+            p = self.script(s.address, "--wait", "10", "--expect-brand-gold", "#d2bc94")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("expected #d2bc94, got #d2bc93", p.stdout)
+
+    def test_tool_changes_through_the_script(self):
+        with Server() as a, Server({"extra_tool"}) as b:
+            p = self.script("--tool-changes", a.address, b.address, "--labels", "5589c62", "abcdef0")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("**tools/list, 5589c62 to abcdef0:** 5 tools to 6; 1 added", p.stdout)
+        self.assertIn("Added: `extra_tool`", p.stdout)
+
     def test_address_and_compare_are_exclusive(self):
         p = self.script("http://127.0.0.1:1", "--compare-tools", "http://a", "http://b")
         self.assertEqual(p.returncode, 2)
-        self.assertIn("give either an address or --compare-tools A B", p.stderr)
+        self.assertIn("give one of: an address, --compare-tools A B, --tool-changes OLD NEW", p.stderr)
+
+
+
+
+class TestExpectedBrandGold(unittest.TestCase):
+    """Session 4's D3: the live probe is told the anchor it expects."""
+
+    def run_with(self, argv_tail, faults=()):
+        with Server(faults) as s:
+            out = io.StringIO()
+            old, sys.stdout = sys.stdout, out
+            try:
+                code = probe.main([s.address, "--wait", "5", "--timeout", "5"] + argv_tail)
+            finally:
+                sys.stdout = old
+        return code, out.getvalue().splitlines()
+
+    def test_default_is_the_one_it_had(self):
+        self.assertEqual(probe.BRAND_GOLD, "#d2bc93")
+        code, lines = self.run_with([])
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(results(lines)["convert_color('brand gold')"],
+                         ("PASS", "brand gold -> #d2bc93"))
+
+    def test_named_and_right_passes(self):
+        code, lines = self.run_with(["--expect-brand-gold", "#D2BC93"])
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(lines[-1], "probe: 8 passed, 0 failed")
+
+    def test_named_and_wrong_fails_that_probe_alone_naming_both(self):
+        # The fourth sabotage run: the server is right, the line naming the anchor is not.
+        code, lines = self.run_with(["--expect-brand-gold", "#d2bc94"])
+        self.assertEqual(code, 1)
+        r = results(lines)
+        self.assertEqual([n for n, (v, _) in r.items() if v == "FAIL"],
+                         ["convert_color('brand gold')"], lines)
+        self.assertIn("did not answer #d2bc94: expected #d2bc94, got #d2bc93",
+                      r["convert_color('brand gold')"][1])
+        self.assertEqual(lines[-1], "probe: 7 passed, 1 failed")
+
+    def test_the_right_digits_with_more_after_them_fail(self):
+        # Y3's finding 1, as Codex reproduced it: '#d2bc9300' is not '#d2bc93'.
+        code, lines = self.run_with(["--expect-brand-gold", "#d2bc93"], {"gold_long"})
+        self.assertEqual(code, 1)
+        self.assertIn("expected #d2bc93, got #d2bc9300",
+                      results(lines)["convert_color('brand gold')"][1])
+
+    def test_the_right_value_beside_another_fails(self):
+        code, lines = self.run_with([], {"gold_and_another"})
+        self.assertEqual(code, 1)
+        self.assertIn("expected #d2bc93, got #d2bc93, #d2bc94",
+                      results(lines)["convert_color('brand gold')"][1])
+
+    def test_run_takes_it_too(self):
+        with Server() as s:
+            out = io.StringIO()
+            code = probe.run(s.address, wait=5.0, timeout=5.0, out=out, brand_gold="#000000")
+        self.assertEqual(code, 1)
+        self.assertIn("expected #000000, got #d2bc93", out.getvalue())
+
+    def test_not_a_color_is_refused_before_any_request(self):
+        for bad in ("d2bc93", "#d2bc9", "brand gold", "#gggggg"):
+            with self.assertRaises(SystemExit, msg=bad):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    probe.main(["http://127.0.0.1:9", "--expect-brand-gold", bad])
+
+
+class TestToolChanges(unittest.TestCase):
+    """Session 4's D2: what a bump of app/PIN adds, removes and changes. Not a gate."""
+
+    def test_unchanged(self):
+        md = probe.tool_changes_markdown(TOOLS, TOOLS, "5589c62", "abcdef0")
+        self.assertEqual(md[0], "**tools/list, 5589c62 to abcdef0:** 5 tools to 5; "
+                                "0 added, 0 removed, 0 changed.")
+        self.assertEqual(md[-1], "No tool added, removed or changed.")
+
+    def test_added_removed_changed(self):
+        new = [t for t in TOOLS if t["name"] != "get_palette"]
+        new[1] = _tool("convert_color", ["color"], ["color", "to", "space"])
+        new.append(_tool("blend", [], []))
+        self.assertEqual(probe.tool_changes(TOOLS, new),
+                         (["blend"], ["get_palette"], ["convert_color"]))
+        md = "\n".join(probe.tool_changes_markdown(TOOLS, new))
+        self.assertIn("1 added, 1 removed, 1 changed.", md)
+        self.assertIn("Added: `blend`", md)
+        self.assertIn("Removed: `get_palette`", md)
+        self.assertIn("- `convert_color`: inputSchema", md)
+        self.assertNotIn("space", md)
+
+    def test_changed_names_the_fields_and_prints_none_of_their_values(self):
+        # Y3's finding 2: what a description or schema says is not published.
+        new = [dict(t) for t in TOOLS]
+        new[0]["description"] = "SECRET-IN-DESCRIPTION"
+        new[1] = _tool("convert_color", ["color"], ["color", "to", "SECRET-IN-SCHEMA"])
+        md = "\n".join(probe.tool_changes_markdown(TOOLS, new))
+        self.assertIn(f"- `{TOOLS[0]['name']}`: description", md)
+        self.assertIn("- `convert_color`: inputSchema", md)
+        self.assertNotIn("SECRET", md)
+        self.assertNotIn("stand-in", md)  # nor the old values
+
+    def test_against_servers_exits_0_even_when_they_differ(self):
+        with Server() as a, Server({"schema_changed", "extra_tool"}) as b:
+            out = io.StringIO()
+            code = probe.changes(a.address, b.address, wait=5.0, timeout=5.0, out=out)
+        self.assertEqual(code, 0)
+        self.assertIn("1 added, 0 removed, 1 changed.", out.getvalue())
+
+    def test_one_unreadable_exits_2_and_says_so(self):
+        with Server() as a:
+            out = io.StringIO()
+            code = probe.changes(a.address, f"http://127.0.0.1:{_free_port()}",
+                                 wait=1.0, timeout=2.0, out=out)
+        self.assertEqual(code, 2)
+        self.assertIn("not compared: `new` could not be read", out.getvalue())
+
+    def test_an_unreadable_answer_is_reported_without_its_body(self):
+        # Y3's finding 2: the reason, not the response.
+        with Server() as a, Server({"list_500"}) as b:
+            out = io.StringIO()
+            code = probe.changes(a.address, b.address, wait=5.0, timeout=5.0, out=out)
+        self.assertEqual(code, 2)
+        self.assertIn("could not be read (`tools/list answered 500`)", out.getvalue())
+        self.assertNotIn("SECRET", out.getvalue())
 
 
 if __name__ == "__main__":

@@ -79,7 +79,7 @@ resource "aws_lambda_function" "app" {
   # timeout far above the 1.05 s it took to answer locally. Measured on Lambda
   # by the post-apply probe's "first answer after" line and the function's log.
   memory_size = 1024
-  timeout     = 30
+  timeout = 30
 
   # No reserved concurrency (Session 1's D2): the account's limit is 10, and
   # none of it can be reserved.

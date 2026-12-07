@@ -8,7 +8,7 @@ This repository holds no server code. It builds `rnv-color-mcp` at the commit in
 
 | Path | What it is |
 |---|---|
-| `app/Dockerfile` | The image: `python:3.13-slim`, the Lambda Web Adapter 1.1.0, `rnv-color-mcp` installed as root from the build context, and stateless JSON-response HTTP with palettes in `/tmp` |
+| `app/Dockerfile` | The image: `python:3.13-slim` by its index digest, the Lambda Web Adapter 1.1.0, `rnv-color-mcp` installed as root from the build context, and stateless JSON-response HTTP with palettes in `/tmp` |
 | `app/PIN` | The `rnv-color-mcp` commit the image is built from: one line, its first 7 characters, a space, then all 40 |
 | `scripts/probe.py` | Probes a running image from outside, using the standard library only. Prints one line per probe and ends with `probe: N passed, M failed`. With `--compare-tools A B` it compares two servers' `tools/list` instead |
 | `scripts/test_probe.py` | The probe's tests, run against a stand-in server, showing that each probe can fail |

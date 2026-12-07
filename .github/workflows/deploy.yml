@@ -90,12 +90,12 @@ jobs:
       - name: Clone rnv-color-mcp at app/PIN
         run: |
           set -euo pipefail
-          read -r short full < aws/app/PIN || true
-          test -n "$short"
-          # The tag is made from the full commit (D4), so here it is required.
-          [[ "${full:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "app/PIN has no full 40-character commit" >&2; exit 1; }
+          # Read by scripts/read_pin.sh alone (Session 5's D3), as image.yml and
+          # image_tag.sh read it: both the short and the full commit, or refused.
+          pin=$(bash aws/scripts/read_pin.sh aws/app/PIN)
+          read -r short full <<<"$pin"
           git clone -q --no-checkout "$RNV_COLOR_MCP_URL" src
-          git -C src checkout -q --detach "$short^{commit}"
+          git -C src checkout -q --detach "$full^{commit}"
           head=$(git -C src rev-parse HEAD)
           [ "$head" = "$full" ] || { echo "pin $short is $head, app/PIN says $full" >&2; exit 1; }
           echo "rnv-color-mcp at $head"

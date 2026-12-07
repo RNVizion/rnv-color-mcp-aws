@@ -9,7 +9,7 @@ This repository holds no server code. It builds `rnv-color-mcp` at the commit in
 | Path | What it is |
 |---|---|
 | `app/Dockerfile` | The image: `python:3.13-slim`, the Lambda Web Adapter 1.1.0, `rnv-color-mcp` installed as root from the build context, and stateless JSON-response HTTP with palettes in `/tmp` |
-| `app/PIN` | The `rnv-color-mcp` commit the image is built from |
+| `app/PIN` | The `rnv-color-mcp` commit the image is built from: one line, its first 7 characters, a space, then all 40 |
 | `scripts/probe.py` | Probes a running image from outside, using the standard library only. Prints one line per probe and ends with `probe: N passed, M failed`. With `--compare-tools A B` it compares two servers' `tools/list` instead |
 | `scripts/test_probe.py` | The probe's tests, run against a stand-in server, showing that each probe can fail |
 | `.github/workflows/image.yml` | Runs on every pull request and every push to `main`: builds the image, runs it as Lambda would, tests the probe and probes the image. Where a pull request moves `app/PIN`, its summary also lists the tools the bump adds, removes and changes (information, not a gate) |
@@ -18,6 +18,8 @@ This repository holds no server code. It builds `rnv-color-mcp` at the commit in
 | `stack/` | The service: the Lambda function, its function URL, the URL's two permissions and its log group. See *The service* |
 | `.github/workflows/deploy.yml` | Runs on every push to `main`: builds and probes the image, pushes it, applies `stack/` with the deploy role, probes the live URL and plans again |
 | `scripts/image_tag.sh` | Prints the image's tag: what it was built from |
+| `scripts/read_pin.sh` | The one reader of `app/PIN`: prints its short and full commit, or refuses the line and says why. `image.yml`, `deploy.yml` and `image_tag.sh` read the pin through it alone, so a line one of them refuses, all of them refuse |
+| `scripts/test_read_pin.sh` | The reader's tests, run by `image.yml` before it reads the pin |
 
 ## Build and probe it locally
 
@@ -208,7 +210,7 @@ Session 4 added these to the gates:
 
 The pin moves only by a pull request, and a merge deploys it. Move it after a Dependabot security pull request merges on `rnv-color-mcp`: until then, the image here still carries the old lock. ECR's scan on push warns of a known vulnerability in the deployed image, but it gates nothing.
 
-1. On a branch of this repository, write the new commit in `app/PIN` as the line already there is written: its first 7 characters, a space, then all 40.
+1. On a branch of this repository, write the new commit in `app/PIN` as the line already there is written: its first 7 characters, a space, then all 40. Check it with `bash scripts/read_pin.sh`, which prints the two or says why it refuses the line. It is the only reader of the pin, so a line it accepts here is accepted by `image`, `pr / plan` and the deploy run alike, and a line it refuses fails `image` first.
 2. Open the pull request. **Its body names `rnv-color-mcp`'s phases between the old pin and the new one**, from the Build Runbook's phase list. The service's answers can change at a bump with no version number to show it.
 3. Read its checks:
    - `image`: the image built at the new pin, run as Lambda would run it, and probed. **This is the gate.** Its summary, under *app/PIN*, lists the tools the bump adds, removes and changes. That list is information only, and it never fails the job.
@@ -261,29 +263,29 @@ Four pull requests, each one edit made on GitHub's site, each required to fail a
 
 Line numbers are as of the merge that brought this list.
 
-### 1. A formatting error: fails at `fmt`
+### 1. A formatting error: fails at `fmt` (#5)
 
 - **Branch:** `sabotage-fmt`
 - **Edit:** `stack/main.tf`, line 82, `  timeout     = 30` becomes `  timeout = 30` (the spaces that align it with `memory_size` removed).
 - **Fails:** `pr / terraform`, at its step **fmt**. The run prints `stack/main.tf` and the diff that would restore the spaces, then exits with code 3. `validate` and `tflint` do not run after it.
 - **Passes:** `pr / trivy`, `pr / plan` (both *No changes*) and `image`.
 
-### 2. A bucket opened to the public: fails at `trivy`
+### 2. A bucket opened to the public: fails at `trivy` (#6)
 
 - **Branch:** `sabotage-public-bucket`
 - **Edit:** `bootstrap/state.tf`, line 36, `  block_public_acls       = true` becomes `  block_public_acls       = false`.
 - **Fails:** `pr / trivy`, at its step **trivy config (high and critical fail)**. Its report counts a misconfiguration in `bootstrap/state.tf` and names `AWS-0086 (HIGH)`, the public access block not blocking public ACLs.
 - **Passes:** `pr / terraform` (formatting, `validate` and `tflint` do not judge exposure) and `image`. `pr / plan` passes too, and its `bootstrap` plan shows the block **changed in place**: nothing is applied, because bootstrap changes only by hand.
 
-### 3. A pin that cannot run the Lambda way: fails at the probe, before AWS
+### 3. A pin that cannot run: fails at the probe, before AWS (#9)
 
 - **Branch:** `sabotage-pin`
-- **Edit:** `app/PIN`, line 1, the pin becomes an older commit of `rnv-color-mcp` whose server fails the probe run the Lambda way.
-- **The commit: not named yet.** It must be the newest commit of `rnv-color-mcp` whose image fails `probe.py` when run read-only, with `/tmp` alone writable, as a user that owns nothing. Choosing it means reading `rnv-color-mcp`'s history, which was not available where this list was written. **Until a commit is named here, with the reason it fails, this run is not made.** If no commit fails that way, this run is reported as not made, and nothing is ever committed to `rnv-color-mcp` to make one fail.
-- **Fails:** `image`, at its step **Probe it (Python 3.13)**, with a `FAIL` line for the probe that breaks and a last line `probe: N passed, M failed` with M above 0. A commit whose image does not even build fails one step earlier, at **Build the image**. That is still before AWS, but it is not the gate this run is meant to show.
+- **Edit:** `app/PIN`, line 1, the pin becomes `d8c6362`, an older commit of `rnv-color-mcp`, written as the line already there is written.
+- **The commit: `d8c6362`**, *Delete brand.py*, named by Chris. It deleted `engine/brand.py` while `engine/resolve.py` still imports it, so its server cannot start anywhere: it exits at import with `ModuleNotFoundError: No module named 'engine.brand'`. It fails because the server cannot start at all, not because of something Lambda forbids, and it is not shown to be the newest commit that fails. No commit was made to `rnv-color-mcp` to make one fail.
+- **Fails:** `image`, at its step **Probe it (Python 3.13)**. The server exits at import, so every probe fails and the last line is `probe: 0 passed, 8 failed`. A commit whose image does not even build fails one step earlier, at **Build the image**. That is still before AWS, but it is not the gate this run is meant to show.
 - **Passes:** `pr / terraform`, `pr / trivy` and `pr / plan`.
 
-### 4. A wrong expected anchor: passes every check, fails after the apply
+### 4. A wrong expected anchor: passes every check, fails after the apply (#7, reverted by #8)
 
 - **Branch:** `sabotage-live-probe`
 - **Edit:** `.github/workflows/deploy.yml`, line 286, `            --expect-brand-gold '#d2bc93' \` becomes `            --expect-brand-gold '#d2bc94' \`.

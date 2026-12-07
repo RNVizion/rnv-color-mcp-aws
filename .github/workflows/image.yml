@@ -44,18 +44,21 @@ jobs:
           git -C aws checkout -q --detach FETCH_HEAD
           git -C aws log -1 --format='this repository at %H'
 
+      - name: Test the pin's reader
+        run: bash aws/scripts/test_read_pin.sh
+
+      # Session 5's D3: app/PIN is read by scripts/read_pin.sh alone, here as in
+      # deploy.yml and image_tag.sh, so a line plan or deploy would refuse is
+      # refused here first.
       - name: Clone rnv-color-mcp at app/PIN
         run: |
           set -euo pipefail
-          read -r short full < aws/app/PIN || true
-          test -n "$short"
+          pin=$(bash aws/scripts/read_pin.sh aws/app/PIN)
+          read -r short full <<<"$pin"
           git clone -q --no-checkout "$RNV_COLOR_MCP_URL" src
-          git -C src checkout -q --detach "$short^{commit}"
+          git -C src checkout -q --detach "$full^{commit}"
           head=$(git -C src rev-parse HEAD)
-          case "$head" in "$short"*) ;; *) echo "pin $short resolved to $head" >&2; exit 1 ;; esac
-          if [ -n "${full:-}" ] && [ "$head" != "$full" ]; then
-            echo "pin $short is $head, app/PIN says $full" >&2; exit 1
-          fi
+          [ "$head" = "$full" ] || { echo "pin $short is $head, app/PIN says $full" >&2; exit 1; }
           echo "rnv-color-mcp at $head"
 
       - name: Test the probe (Python 3.13)
@@ -93,15 +96,18 @@ jobs:
             fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$BASE_SHA" \
             || not_compared "the base commit could not be fetched"
           git -C base checkout -q --detach FETCH_HEAD || not_compared "the base commit could not be checked out"
-          read -r new_short new_full < aws/app/PIN || true
-          read -r old_short old_full < base/app/PIN || true
-          [ -n "${old_short:-}" ] || not_compared "the base has no app/PIN"
-          if [ "${old_full:-$old_short}" = "${new_full:-$new_short}" ]; then
+          # Both pins by the one reader, this commit's (D3); the step above has
+          # already refused a bad pin here.
+          read -r new_short new_full <<<"$(bash aws/scripts/read_pin.sh aws/app/PIN)"
+          [ -f base/app/PIN ] || not_compared "the base has no app/PIN"
+          old_pin=$(bash aws/scripts/read_pin.sh base/app/PIN 2>&1) \
+            || not_compared "the base's app/PIN is refused by scripts/read_pin.sh (${old_pin#base/app/PIN: })"
+          read -r old_short old_full <<<"$old_pin"
+          if [ "$old_full" = "$new_full" ]; then
             say "Unchanged by this pull request: \`${new_short}\`."
             exit 0
           fi
-          old_ref=${old_full:-$old_short}
-          [[ "$old_ref" =~ ^[0-9a-f]{7,40}$ ]] || not_compared "the base's app/PIN is not a commit"
+          old_ref=$old_full
           say "Moved from \`${old_short}\` to \`${new_short}\`. The probe above, at \`${new_short}\`, is the gate; what follows is information."
           git clone -q --no-checkout src src-previous || not_compared "rnv-color-mcp could not be cloned again"
           git -C src-previous checkout -q --detach "$old_ref^{commit}" || not_compared "\`$old_ref\` is not a commit of rnv-color-mcp"

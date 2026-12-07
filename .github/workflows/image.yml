@@ -70,10 +70,56 @@ jobs:
       - name: Probe it (Python 3.13)
         run: docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" python /scripts/probe.py http://localhost:7860
 
+      # Session 4's D2, decision 16(d): where a pull request moves app/PIN, the
+      # previous pin's image (the base's pin, built with the base's Dockerfile,
+      # as main deploys it) is run beside this one, and the job summary says
+      # which tools the bump adds, removes and changes. Information, not a gate:
+      # the probe above is the gate, and this step never fails the job; where it
+      # cannot compare, the summary says why.
+      - name: The bump's tool-set difference (information, not a gate)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -uo pipefail
+          say() { echo "$1"; printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"; }
+          echo "## app/PIN" >> "$GITHUB_STEP_SUMMARY"
+          not_compared() { say "Not compared: $1."; exit 0; }
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init -q base
+          git -C base -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$BASE_SHA" \
+            || not_compared "the base commit could not be fetched"
+          git -C base checkout -q --detach FETCH_HEAD || not_compared "the base commit could not be checked out"
+          read -r new_short new_full < aws/app/PIN || true
+          read -r old_short old_full < base/app/PIN || true
+          [ -n "${old_short:-}" ] || not_compared "the base has no app/PIN"
+          if [ "${old_full:-$old_short}" = "${new_full:-$new_short}" ]; then
+            say "Unchanged by this pull request: \`${new_short}\`."
+            exit 0
+          fi
+          old_ref=${old_full:-$old_short}
+          [[ "$old_ref" =~ ^[0-9a-f]{7,40}$ ]] || not_compared "the base's app/PIN is not a commit"
+          say "Moved from \`${old_short}\` to \`${new_short}\`. The probe above, at \`${new_short}\`, is the gate; what follows is information."
+          git clone -q --no-checkout src src-previous || not_compared "rnv-color-mcp could not be cloned again"
+          git -C src-previous checkout -q --detach "$old_ref^{commit}" || not_compared "\`$old_ref\` is not a commit of rnv-color-mcp"
+          docker build -q -t rnv-color-mcp-aws:previous -f base/app/Dockerfile src-previous \
+            || not_compared "the previous pin's image did not build"
+          docker run -d --name rnvprevious --read-only --tmpfs /tmp --user 993:990 -p 7861:7860 rnv-color-mcp-aws:previous \
+            || not_compared "the previous pin's image did not start"
+          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
+            python /scripts/probe.py --tool-changes http://localhost:7861 http://localhost:7860 \
+            --labels "${old_short}" "${new_short}" > "$RUNNER_TEMP/tool-changes.md" 2>&1
+          cat "$RUNNER_TEMP/tool-changes.md"
+          { echo; cat "$RUNNER_TEMP/tool-changes.md"; } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
       - name: Server log
         if: always()
         run: docker logs rnvprobe || true
 
-      - name: Remove the container
+      - name: Remove the containers
         if: always()
-        run: docker rm -f rnvprobe || true
+        run: docker rm -f rnvprobe rnvprevious || true

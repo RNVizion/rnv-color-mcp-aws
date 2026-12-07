@@ -28,9 +28,20 @@ env:
     bootstrap
     stack
   REPOSITORY_NAME: rnv-color-mcp-aws
+  # Session 4's D1: tflint, its AWS ruleset and trivy, each at a pinned version
+  # and the SHA-256 of its linux amd64 archive as its publisher's checksums file
+  # lists it. Each download must match the sum here and be listed in that file
+  # with that sum. The sums here are the anchor: read once, by hand, from the
+  # release page; never fetched by the run that checks against them.
+  TFLINT_VERSION: ""
+  TFLINT_SHA256: ""
+  TFLINT_RULESET_AWS_VERSION: ""
+  TFLINT_RULESET_AWS_SHA256: ""
+  TRIVY_VERSION: ""
+  TRIVY_SHA256: ""
 
 jobs:
-  # fmt, validate: no AWS, no id-token.
+  # fmt, validate, tflint: no AWS, no id-token.
   terraform:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -89,6 +100,118 @@ jobs:
             terraform -chdir="$d" validate
             echo "::endgroup::"
           done
+
+      # D1. The ruleset is put where tflint looks for an installed plugin of that
+      # source and version, so `tflint --init` (a download checked only by
+      # tflint itself) is never run.
+      - name: Install tflint and its AWS ruleset, checked against their pinned sums
+        run: |
+          set -euo pipefail
+          for v in TFLINT_VERSION TFLINT_SHA256 TFLINT_RULESET_AWS_VERSION TFLINT_RULESET_AWS_SHA256; do
+            [ -n "${!v}" ] || { echo "$v is not pinned in pr.yml" >&2; exit 1; }
+          done
+          # get REPO VERSION ASSET SUMS_FILE PINNED_SHA256: the asset, checked
+          # against the pin and against the publisher's checksums file.
+          get() {
+            local base="https://github.com/$1/releases/download/v$2"
+            curl -fsSLO "$base/$3"
+            curl -fsSL "$base/$4" -o "$4"
+            echo "$5  $3" | sha256sum -c -
+            grep -qxE "$5[[:space:]]+\*?$3" "$4" \
+              || { echo "$3: the pinned sum is not the one $1 v$2's $4 lists" >&2; exit 1; }
+          }
+          dl="$RUNNER_TEMP/tflint-get"; bin="$RUNNER_TEMP/tflint-bin"
+          plugins="$RUNNER_TEMP/tflint-plugins"
+          mkdir -p "$dl/tflint" "$dl/aws" "$bin"
+          (cd "$dl/tflint" && get terraform-linters/tflint "$TFLINT_VERSION" \
+            tflint_linux_amd64.zip checksums.txt "$TFLINT_SHA256")
+          (cd "$dl/aws" && get terraform-linters/tflint-ruleset-aws "$TFLINT_RULESET_AWS_VERSION" \
+            tflint-ruleset-aws_linux_amd64.zip checksums.txt "$TFLINT_RULESET_AWS_SHA256")
+          unzip -q -o "$dl/tflint/tflint_linux_amd64.zip" tflint -d "$bin"
+          dest="$plugins/github.com/terraform-linters/tflint-ruleset-aws/$TFLINT_RULESET_AWS_VERSION"
+          mkdir -p "$dest"
+          unzip -q -o "$dl/aws/tflint-ruleset-aws_linux_amd64.zip" tflint-ruleset-aws -d "$dest"
+          # The configuration: the bundled Terraform rules' recommended preset and
+          # the AWS ruleset at the version installed above, nothing else.
+          cat > "$RUNNER_TEMP/tflint.hcl" <<EOF
+          plugin "terraform" {
+            enabled = true
+            preset  = "recommended"
+          }
+
+          plugin "aws" {
+            enabled = true
+            version = "$TFLINT_RULESET_AWS_VERSION"
+            source  = "github.com/terraform-linters/tflint-ruleset-aws"
+          }
+          EOF
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "TFLINT_PLUGIN_DIR=$plugins" >> "$GITHUB_ENV"
+          "$bin/tflint" --version
+
+      - name: tflint
+        working-directory: aws
+        run: |
+          set -euo pipefail
+          for d in $TF_DIRS; do
+            echo "::group::$d"
+            tflint --chdir="$d" --config="$RUNNER_TEMP/tflint.hcl" --format=compact
+            echo "::endgroup::"
+          done
+
+  # trivy config, D1: a job of its own, with no id-token and no AWS, so a
+  # scanner that turned on its user holds nothing to steal but this
+  # repository's code, which is public. The token clones the repository and
+  # no step after that is given it. The checks are the ones built into the
+  # pinned binary: no update of them is fetched. Terraform alone is scanned
+  # (app/Dockerfile is the image job's to prove, by running it as Lambda would).
+  trivy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Clone this repository at the commit under test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init -q aws
+          git -C aws -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C aws checkout -q --detach FETCH_HEAD
+          git -C aws log -1 --format='this repository at %H'
+
+      - name: Install trivy, checked against its pinned sum
+        run: |
+          set -euo pipefail
+          for v in TRIVY_VERSION TRIVY_SHA256; do
+            [ -n "${!v}" ] || { echo "$v is not pinned in pr.yml" >&2; exit 1; }
+          done
+          asset="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          sums="trivy_${TRIVY_VERSION}_checksums.txt"
+          base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          dl="$RUNNER_TEMP/trivy-get"; bin="$RUNNER_TEMP/trivy-bin"
+          mkdir -p "$dl" "$bin"; cd "$dl"
+          curl -fsSLO "$base/$asset"
+          curl -fsSLO "$base/$sums"
+          echo "$TRIVY_SHA256  $asset" | sha256sum -c -
+          grep -qxE "$TRIVY_SHA256[[:space:]]+\*?$asset" "$sums" \
+            || { echo "$asset: the pinned sum is not the one trivy v$TRIVY_VERSION's $sums lists" >&2; exit 1; }
+          tar -xzf "$asset" -C "$bin" trivy
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/trivy" --version
+
+      - name: trivy config (high and critical fail)
+        working-directory: aws
+        run: |
+          set -euo pipefail
+          trivy config --misconfig-scanners terraform --severity HIGH,CRITICAL --exit-code 1 \
+            --skip-check-update --skip-version-check .
 
   # plan, with the plan role: the only job that may ask GitHub for an OIDC token.
   #

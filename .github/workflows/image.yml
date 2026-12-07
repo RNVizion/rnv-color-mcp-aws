@@ -111,9 +111,17 @@ jobs:
             || not_compared "the previous pin's image did not start"
           docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
             python /scripts/probe.py --tool-changes http://localhost:7861 http://localhost:7860 \
-            --labels "${old_short}" "${new_short}" > "$RUNNER_TEMP/tool-changes.md" 2>&1
+            --labels "${old_short}" "${new_short}" \
+            > "$RUNNER_TEMP/tool-changes.md" 2> "$RUNNER_TEMP/tool-changes.err"
+          rc=$?
+          # probe.py's own output names tools and fields alone; its stderr (an
+          # unforeseen traceback) could quote a server's answer, so it is neither
+          # logged nor summarized (Y3's finding 2).
           cat "$RUNNER_TEMP/tool-changes.md"
           { echo; cat "$RUNNER_TEMP/tool-changes.md"; } >> "$GITHUB_STEP_SUMMARY"
+          if [ -s "$RUNNER_TEMP/tool-changes.err" ]; then
+            say "probe.py exited $rc and wrote to stderr; not printed, as it may quote a server's answer."
+          fi
           exit 0
 
       - name: Server log

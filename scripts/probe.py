@@ -35,9 +35,14 @@ before a merge and fails only the probe of the function URL after the apply.
 
 --tool-changes OLD NEW asks two servers for tools/list and prints, as Markdown
 for a job summary, the tools added, removed and changed from OLD to NEW (by
-name, description and input schema). It is information, not a gate (Session 4's
-D2): it exits 0 whenever both were read, differences or not, and 2 when one
-could not be.
+name, description and input schema). For a changed tool it names the fields
+that changed and never prints their values, and where a server cannot be read
+it gives the reason without the server's answer: what it prints is published.
+It is information, not a gate (Session 4's D2): it exits 0 whenever both were
+read, differences or not, and 2 when one could not be.
+
+convert_color('brand gold') passes only when every hex value its answer holds,
+each taken whole, is the expected one: '#d2bc9300' is not '#d2bc93'.
 """
 from __future__ import annotations
 
@@ -62,12 +67,23 @@ ACCEPT = "application/json, text/event-stream"
 
 BRAND_GOLD = "#d2bc93"  # the default; --expect-brand-gold names another
 HEX_COLOR = re.compile(r"#[0-9a-f]{6}")
+# A hex value in an answer, taken whole: '#', then every letter and digit after it.
+HEX_TOKEN = re.compile(r"(?<![0-9A-Za-z_])#[0-9A-Fa-f][0-9A-Za-z]*")
 NOT_DURABLE_REASON = "no HF_TOKEN: local working copy only"
 PROBE_PALETTE = "rnv-color-mcp-aws probe"
 
 
 class ProbeError(Exception):
-    """A probe's failure, with the reason it prints."""
+    """A probe's failure, with the reason it prints.
+
+    `public` is the reason with nothing the server answered in it, for output
+    that is published (the bump's job summary); it is the message itself when
+    none is given.
+    """
+
+    def __init__(self, message: str, public: str | None = None):
+        super().__init__(message)
+        self.public = message if public is None else public
 
 
 def _is_local(hostname: str) -> bool:
@@ -122,23 +138,29 @@ class Client:
             headers["MCP-Protocol-Version"] = PROTOCOL_VERSION
         status, rh, data = self.request("POST", MCP_PATH, json.dumps(msg).encode(), headers)
         if status != 200:
-            raise ProbeError(f"{method} answered {status}: {_snippet(data)}")
+            raise ProbeError(f"{method} answered {status}: {_snippet(data)}",
+                             f"{method} answered {status}")
         ctype = rh.get("content-type", "")
         if not ctype.startswith("application/json"):
             raise ProbeError(
                 f"{method} answered as {ctype or 'no content-type'}, not application/json "
-                "(FASTMCP_JSON_RESPONSE not in effect)")
+                "(FASTMCP_JSON_RESPONSE not in effect)",
+                f"{method} answered other than application/json")
         try:
             body = json.loads(data)
         except ValueError:
-            raise ProbeError(f"{method} answered with JSON that does not parse: {_snippet(data)}")
+            raise ProbeError(f"{method} answered with JSON that does not parse: {_snippet(data)}",
+                             f"{method} answered with JSON that does not parse")
         if not isinstance(body, dict):
-            raise ProbeError(f"{method} answered with a non-object: {_snippet(data)}")
+            raise ProbeError(f"{method} answered with a non-object: {_snippet(data)}",
+                             f"{method} answered with a non-object")
         if "error" in body:
-            raise ProbeError(f"{method} answered a JSON-RPC error: {json.dumps(body['error'])[:200]}")
+            raise ProbeError(f"{method} answered a JSON-RPC error: {json.dumps(body['error'])[:200]}",
+                             f"{method} answered a JSON-RPC error")
         result = body.get("result")
         if not isinstance(result, dict):
-            raise ProbeError(f"{method} answered with no result object: {_snippet(data)}")
+            raise ProbeError(f"{method} answered with no result object: {_snippet(data)}",
+                             f"{method} answered with no result object")
         return result, rh
 
     def call_tool(self, name: str, arguments: dict) -> dict:
@@ -277,12 +299,15 @@ def probe_convert_brand_gold(c: Client, expected: str = BRAND_GOLD) -> str:
     if "to" in (schema.get("properties") or {}):
         args["to"] = "hex"
     result = c.call_tool("convert_color", args)
-    text = _tool_text(result).lower()
-    if expected not in text:
-        got = sorted(set(HEX_COLOR.findall(text)))
+    text = _tool_text(result)
+    # Every hex value the answer holds, each whole: '#d2bc9300' is one value, not
+    # '#d2bc93' with more after it. The answer passes only when it holds the
+    # expected value and no other (Session 4's Y3, finding 1).
+    got = sorted({m.lower() for m in HEX_TOKEN.findall(text)})
+    if got != [expected]:
         raise ProbeError(f"convert_color('brand gold') did not answer {expected}: "
                          f"expected {expected}, got {', '.join(got) or 'no hex color'}: "
-                         f"{_snippet(_tool_text(result).encode())}")
+                         f"{_snippet(text.encode())}")
     return f"brand gold -> {expected}"
 
 
@@ -433,7 +458,7 @@ def tools_by_name(tools: list) -> dict:
     found = {}
     for t in tools:
         if not isinstance(t, dict) or not t.get("name"):
-            raise ProbeError(f"a tool has no name: {json.dumps(t)[:120]}")
+            raise ProbeError(f"a tool has no name: {json.dumps(t)[:120]}", "a tool has no name")
         if t["name"] in found:
             raise ProbeError(f"tool {t['name']} is listed twice")
         found[t["name"]] = t
@@ -503,12 +528,6 @@ def compare(a_address: str, b_address: str, wait: float = 60.0, timeout: float =
 
 # ---- the bump's tool-set difference (Session 4's D2) -----------------------
 
-def _fence(text: str) -> str:
-    """A code fence longer than any run of backticks in the text."""
-    longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
-    return "`" * max(3, longest + 1)
-
-
 def _md_inline(text: str) -> str:
     """A name, safe inside a Markdown code span on one line."""
     one = " ".join(str(text).split())
@@ -544,23 +563,21 @@ def tool_changes_markdown(old: list, new: list, old_label: str = "old",
         lines.append("")
         lines.append("No tool added, removed or changed.")
         return lines
+    # Names and which fields changed, never the fields' values: a description or
+    # schema is the server's text, and this goes to a log and a job summary
+    # (Session 4's Y3, finding 2).
     to, tn = tools_by_name(old), tools_by_name(new)
     for title, names in (("Added", added), ("Removed", removed)):
         if names:
             lines.append("")
             lines.append(f"{title}: " + ", ".join(_md_inline(n) for n in names))
-    for name in changed:
-        diff = []
-        for field in ("description", "inputSchema"):
-            va, vb = _canonical(to[name].get(field)), _canonical(tn[name].get(field))
-            if va != vb:
-                diff.extend(difflib.unified_diff(
-                    va.splitlines(), vb.splitlines(),
-                    fromfile=f"{old_label} {field}", tofile=f"{new_label} {field}",
-                    lineterm="", n=2))
-        body = "\n".join(diff)
-        fence = _fence(body)
-        lines += ["", f"Changed: {_md_inline(name)}", "", f"{fence}diff", body, fence]
+    if changed:
+        lines.append("")
+        lines.append("Changed:")
+        for name in changed:
+            fields = [f for f in ("description", "inputSchema")
+                      if _canonical(to[name].get(f)) != _canonical(tn[name].get(f))]
+            lines.append(f"- {_md_inline(name)}: {' and '.join(fields)}")
     return lines
 
 
@@ -578,8 +595,11 @@ def changes(old_address: str, new_address: str, wait: float = 60.0, timeout: flo
             tools = c.tools()
             tools_by_name(tools)
         except (ProbeError, OSError, http.client.HTTPException) as e:
+            # The reason without the response: a ProbeError's message can quote
+            # the server's answer, and this is published (Y3, finding 2).
+            reason = e.public if isinstance(e, ProbeError) else type(e).__name__
             print(f"**tools/list, {old_label} to {new_label}:** not compared: "
-                  f"{_md_inline(label)} could not be read ({_md_inline(e)}).", file=out, flush=True)
+                  f"{_md_inline(label)} could not be read ({_md_inline(reason)}).", file=out, flush=True)
             return 2
         listed.append(tools)
     for line in tool_changes_markdown(listed[0], listed[1], old_label, new_label):

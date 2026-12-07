@@ -139,6 +139,9 @@ class StandIn(BaseHTTPRequestHandler):
             self._send(400, json.dumps({"jsonrpc": "2.0", "id": "server-error", "error": {
                 "code": -32600, "message": "Bad Request: Missing session ID"}}).encode())
             return
+        if "list_500" in self.faults and method == "tools/list":
+            self._send(500, b'{"detail":"SECRET-IN-BODY"}')
+            return
         answer = self._answer(method, msg.get("params") or {})
         if "error" in answer:
             payload = {"jsonrpc": "2.0", "id": rid, "error": answer["error"]}
@@ -198,6 +201,10 @@ class StandIn(BaseHTTPRequestHandler):
                 return refuse(f"bad arguments {sorted(args)}")
             if args["color"] != "brand gold":
                 return refuse(f"Unknown color {args['color']!r}")
+            if "gold_long" in f:  # Y3's finding 1: the right six digits, then more
+                return ok({"hex": "#d2bc9300"})
+            if "gold_and_another" in f:
+                return ok({"hex": "#d2bc93", "nearest": "#d2bc94"})
             return ok({"hex": "#d2bc94" if "wrong_gold" in f else "#d2bc93"})
         if name == "save_palette":
             if "store_read_only" in f:
@@ -611,6 +618,19 @@ class TestExpectedBrandGold(unittest.TestCase):
                       r["convert_color('brand gold')"][1])
         self.assertEqual(lines[-1], "probe: 7 passed, 1 failed")
 
+    def test_the_right_digits_with_more_after_them_fail(self):
+        # Y3's finding 1, as Codex reproduced it: '#d2bc9300' is not '#d2bc93'.
+        code, lines = self.run_with(["--expect-brand-gold", "#d2bc93"], {"gold_long"})
+        self.assertEqual(code, 1)
+        self.assertIn("expected #d2bc93, got #d2bc9300",
+                      results(lines)["convert_color('brand gold')"][1])
+
+    def test_the_right_value_beside_another_fails(self):
+        code, lines = self.run_with([], {"gold_and_another"})
+        self.assertEqual(code, 1)
+        self.assertIn("expected #d2bc93, got #d2bc93, #d2bc94",
+                      results(lines)["convert_color('brand gold')"][1])
+
     def test_run_takes_it_too(self):
         with Server() as s:
             out = io.StringIO()
@@ -644,17 +664,19 @@ class TestToolChanges(unittest.TestCase):
         self.assertIn("1 added, 1 removed, 1 changed.", md)
         self.assertIn("Added: `blend`", md)
         self.assertIn("Removed: `get_palette`", md)
-        self.assertIn("Changed: `convert_color`", md)
-        self.assertIn('+    "space": {},', md)
+        self.assertIn("- `convert_color`: inputSchema", md)
+        self.assertNotIn("space", md)
 
-    def test_a_backtick_in_a_description_cannot_close_the_fence(self):
+    def test_changed_names_the_fields_and_prints_none_of_their_values(self):
+        # Y3's finding 2: what a description or schema says is not published.
         new = [dict(t) for t in TOOLS]
-        new[0]["description"] = "```\n# injected heading\n```"
-        md = probe.tool_changes_markdown(TOOLS, new)
-        opening = next(l for l in md if l.endswith("diff"))
-        fence = opening[:-len("diff")]
-        self.assertGreater(len(fence), 3)
-        self.assertEqual(md[md.index(opening) + 2], fence)
+        new[0]["description"] = "SECRET-IN-DESCRIPTION"
+        new[1] = _tool("convert_color", ["color"], ["color", "to", "SECRET-IN-SCHEMA"])
+        md = "\n".join(probe.tool_changes_markdown(TOOLS, new))
+        self.assertIn(f"- `{TOOLS[0]['name']}`: description", md)
+        self.assertIn("- `convert_color`: inputSchema", md)
+        self.assertNotIn("SECRET", md)
+        self.assertNotIn("stand-in", md)  # nor the old values
 
     def test_against_servers_exits_0_even_when_they_differ(self):
         with Server() as a, Server({"schema_changed", "extra_tool"}) as b:
@@ -670,6 +692,15 @@ class TestToolChanges(unittest.TestCase):
                                  wait=1.0, timeout=2.0, out=out)
         self.assertEqual(code, 2)
         self.assertIn("not compared: `new` could not be read", out.getvalue())
+
+    def test_an_unreadable_answer_is_reported_without_its_body(self):
+        # Y3's finding 2: the reason, not the response.
+        with Server() as a, Server({"list_500"}) as b:
+            out = io.StringIO()
+            code = probe.changes(a.address, b.address, wait=5.0, timeout=5.0, out=out)
+        self.assertEqual(code, 2)
+        self.assertIn("could not be read (`tools/list answered 500`)", out.getvalue())
+        self.assertNotIn("SECRET", out.getvalue())
 
 
 if __name__ == "__main__":

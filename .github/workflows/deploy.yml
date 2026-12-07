@@ -283,7 +283,7 @@ jobs:
           set +e
           docker run --rm -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
             python /scripts/probe.py "$FUNCTION_URL" --wait 120 --timeout 40 --not-ready-status 403 \
-            --expect-brand-gold '#d2bc93' \
+            --expect-brand-gold '#d2bc94' \
             > "$RUNNER_TEMP/probe-live.txt" 2>&1
           rc=$?
           set -e

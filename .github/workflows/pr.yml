@@ -33,12 +33,16 @@ env:
   # lists it. Each download must match the sum here and be listed in that file
   # with that sum. The sums here are the anchor: read once, by hand, from the
   # release page; never fetched by the run that checks against them.
-  TFLINT_VERSION: ""
-  TFLINT_SHA256: ""
-  TFLINT_RULESET_AWS_VERSION: ""
-  TFLINT_RULESET_AWS_SHA256: ""
-  TRIVY_VERSION: ""
-  TRIVY_SHA256: ""
+  # Read by Chris on 6 December 2026: each the latest release (immutable), and
+  # the sha256 GitHub records for that file. The ruleset's 0.50.0 notes name no
+  # minimum TFLint. Trivy 0.77.0 was published 1 December 2026, after the March
+  # 2026 compromise of its releases (0.69.4 malicious).
+  TFLINT_VERSION: "0.66.0"
+  TFLINT_SHA256: 22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e
+  TFLINT_RULESET_AWS_VERSION: "0.50.0"
+  TFLINT_RULESET_AWS_SHA256: cdd433fdbc0929e7b9f9709dd9e72237fdfe1fc235674445c284b1e4b94a5c26
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
 
 jobs:
   # fmt, validate, tflint: no AWS, no id-token.

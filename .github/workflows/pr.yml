@@ -18,6 +18,9 @@ permissions:
 
 env:
   TF_VERSION: 1.17.2
+  # Amendment A, A2: the zip's SHA-256, pinned here as well as checked against
+  # the signed sums, so a re-signed sums file alone cannot pass another zip.
+  TF_ZIP_SHA256: e6f16b2f0b137ee5729caa8c4e79a3bae4ee261acd198a1fcfa8584a6296605b
   # HashiCorp's release key, primary key fingerprint.
   HASHICORP_KEY_FPR: C874011F0AB405110D02105534365D9472D7468F
   AWS_REGION: us-east-2
@@ -86,6 +89,7 @@ jobs:
             | awk -v k="$HASHICORP_KEY_FPR" '$2=="VALIDSIG" && $NF==k {ok=1} END{exit !ok}' \
             || { echo "SHA256SUMS signature not valid by $HASHICORP_KEY_FPR" >&2; exit 1; }
           grep " ${zip}\$" "$sums" | sha256sum -c -
+          echo "$TF_ZIP_SHA256  $zip" | sha256sum -c -
           unzip -q -o "$zip" terraform -d "$bin"
           echo "$bin" >> "$GITHUB_PATH"
           "$bin/terraform" version
@@ -302,6 +306,7 @@ jobs:
             | awk -v k="$HASHICORP_KEY_FPR" '$2=="VALIDSIG" && $NF==k {ok=1} END{exit !ok}' \
             || { echo "SHA256SUMS signature not valid by $HASHICORP_KEY_FPR" >&2; exit 1; }
           grep " ${zip}\$" "$sums" | sha256sum -c -
+          echo "$TF_ZIP_SHA256  $zip" | sha256sum -c -
           unzip -q -o "$zip" terraform -d "$bin"
           echo "$bin" >> "$GITHUB_PATH"
           "$bin/terraform" version

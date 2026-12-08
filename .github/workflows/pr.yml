@@ -243,6 +243,11 @@ jobs:
       TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
       AWS_ROLE_ARN: ${{ secrets.AWS_PLAN_ROLE_ARN }}
       AWS_ROLE_SESSION_NAME: pr-${{ github.run_id }}
+      # Session 6's D1: the public half of Chris's key, for the stack's plan.
+      # The stack's input is sensitive, so no plan prints it. The signing key,
+      # RNV_AUTH_SIGNING_KEY, is never given to this workflow (D3): a pull
+      # request's plan needs no token.
+      TF_VAR_auth_public_key: ${{ secrets.RNV_AUTH_PUBLIC_KEY }}
     steps:
       - name: Plan only the owner's own pull request, from this repository
         env:
@@ -267,6 +272,7 @@ jobs:
           set -euo pipefail
           [ -n "$TF_STATE_BUCKET" ] || { echo "repository secret TF_STATE_BUCKET is not set" >&2; exit 1; }
           [ -n "$AWS_ROLE_ARN" ] || { echo "repository secret AWS_PLAN_ROLE_ARN is not set" >&2; exit 1; }
+          [ -n "$TF_VAR_auth_public_key" ] || { echo "repository secret RNV_AUTH_PUBLIC_KEY is not set" >&2; exit 1; }
           account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
           [[ "$account" =~ ^[0-9]{12}$ ]] || { echo "AWS_PLAN_ROLE_ARN is not a role ARN" >&2; exit 1; }
           echo "::add-mask::$account"
@@ -362,14 +368,22 @@ jobs:
               # before the plan runs, and taken out of the summary by hand. The
               # output is sensitive, so a plan does not print it; this is for
               # anything that would.
+              #
+              # D2: it is also the stack's auth_url, the function's own address
+              # and its tokens' audience, which the function cannot name in the
+              # plan that makes it. Only this region's function URL is taken;
+              # anything else is refused without being printed.
               url=$(terraform -chdir=stack output -json | jq -r '.function_url.value // empty')
-              if [[ "$url" =~ ^https://([a-z0-9]+)\. ]]; then
+              if [[ "$url" =~ ^https://([a-z0-9]+)\.lambda-url\.us-east-2\.on\.aws/$ ]]; then
                 url_id=${BASH_REMATCH[1]}
                 echo "::add-mask::$url_id"
                 echo "::add-mask::$url"
+              else
+                echo "the stack's state holds no function URL to name as the audience (D2): auth on needs a function that exists" >&2
+                exit 1
               fi
               stack_image
-              vars=(-var "image=$image")
+              vars=(-var "image=$image" -var "auth_url=${url%/}")
               echo "$image_note"
             fi
             set +e

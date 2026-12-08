@@ -12,6 +12,13 @@
 #
 # The deploy role trusts this repository's main alone (bootstrap/iam.tf), and
 # main takes only pull requests.
+#
+# Session 6, auth on. The function runs with the server's own auth (stack/,
+# D1), naming the function URL read from the state before the apply (D2). The
+# image is probed with auth on before anything reaches AWS, against a key pair
+# made in the job and thrown away (D5); the live URL is probed with tokens
+# minted here, from the repository secret RNV_AUTH_SIGNING_KEY (D3), which is
+# given to one step of this job alone and to no other workflow.
 
 name: deploy
 
@@ -64,12 +71,20 @@ jobs:
       TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
       AWS_ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
       AWS_ROLE_SESSION_NAME: deploy-${{ github.run_id }}
+      # D1: the public half of Chris's key, given to the stack. Public, but
+      # the stack's input is sensitive (stack/variables.tf), so no plan prints
+      # it. The signing key is not here: one step below is given it.
+      TF_VAR_auth_public_key: ${{ secrets.RNV_AUTH_PUBLIC_KEY }}
+      # The server's default issuer (RNV_AUTH_ISSUER is not set, D1), which
+      # every token minted here names.
+      AUTH_ISSUER: https://rnvizion.dev
     steps:
       - name: Keep the account's number and the bucket's name out of the log
         run: |
           set -euo pipefail
           [ -n "$TF_STATE_BUCKET" ] || { echo "repository secret TF_STATE_BUCKET is not set" >&2; exit 1; }
           [ -n "$AWS_ROLE_ARN" ] || { echo "repository secret AWS_DEPLOY_ROLE_ARN is not set" >&2; exit 1; }
+          [ -n "$TF_VAR_auth_public_key" ] || { echo "repository secret RNV_AUTH_PUBLIC_KEY is not set" >&2; exit 1; }
           account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
           [[ "$account" =~ ^[0-9]{12}$ ]] || { echo "AWS_DEPLOY_ROLE_ARN is not a role ARN" >&2; exit 1; }
           echo "::add-mask::$account"
@@ -114,6 +129,10 @@ jobs:
       - name: Test the probe (Python 3.13)
         run: docker run --rm -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" python /scripts/test_probe.py
 
+      # D4: the token script, against keys its test makes and removes.
+      - name: Test the token script
+        run: bash aws/scripts/test_mint_token.sh
+
       # A single-platform manifest with no attestations: Lambda takes a Docker v2
       # schema 2 or OCI image of one architecture, never an index of several.
       - name: Build the image
@@ -133,6 +152,42 @@ jobs:
           set -e
           cat "$RUNNER_TEMP/probe-local.txt"
           echo "| Probe, the image built here, before AWS | $(tail -n 1 "$RUNNER_TEMP/probe-local.txt") |" >> "$RUNNER_TEMP/rows.md"
+          exit "$rc"
+
+      # D5: the same image with auth on, before AWS, so a pin that breaks auth
+      # fails here, with no real key. The key pair is made in this step and
+      # removed by it; the server is told the probe's host as its address.
+      - name: Probe it with auth on, against a key made here and thrown away
+        run: |
+          set -euo pipefail
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"; docker rm -f rnvauth >/dev/null 2>&1 || true' EXIT
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$keys/signing.pem" 2>/dev/null
+          RNV_AUTH_PUBLIC_KEY=$(openssl pkey -in "$keys/signing.pem" -pubout)
+          export RNV_AUTH_PUBLIC_KEY
+          base=https://probe0000000000.lambda-url.us-east-2.on.aws
+          resource="$base/mcp"
+          docker run -d --name rnvauth --read-only --tmpfs /tmp --user 993:990 -p 7862:7860 \
+            -e RNV_AUTH=1 -e RNV_AUTH_PUBLIC_KEY -e RNV_AUTH_BASE_URL="$base" -e RNV_AUTH_AUDIENCE="$resource" \
+            "$IMAGE" >/dev/null
+          # Each token masked as soon as it exists, before it is used (D4).
+          mint() { bash aws/scripts/mint_token.sh "$AUTH_ISSUER" "$@" 3<"$keys/signing.pem"; }
+          RNV_PROBE_TOKEN_READ_WRITE=$(mint "$resource" read write); echo "::add-mask::$RNV_PROBE_TOKEN_READ_WRITE"
+          RNV_PROBE_TOKEN_READ=$(mint "$resource" read); echo "::add-mask::$RNV_PROBE_TOKEN_READ"
+          RNV_PROBE_TOKEN_OTHER_AUDIENCE=$(mint https://other0000000000.lambda-url.us-east-2.on.aws/mcp read write)
+          echo "::add-mask::$RNV_PROBE_TOKEN_OTHER_AUDIENCE"
+          rm -f "$keys/signing.pem"
+          export RNV_PROBE_TOKEN_READ_WRITE RNV_PROBE_TOKEN_READ RNV_PROBE_TOKEN_OTHER_AUDIENCE
+          set +e
+          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" \
+            -e RNV_PROBE_TOKEN_READ_WRITE -e RNV_PROBE_TOKEN_READ -e RNV_PROBE_TOKEN_OTHER_AUDIENCE \
+            "$PROBE_RUNNER" python /scripts/probe.py http://localhost:7862 --auth "$resource" \
+            > "$RUNNER_TEMP/probe-local-auth.txt" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/probe-local-auth.txt"
+          echo "| Probe, the image built here, auth on, a key thrown away | $(tail -n 1 "$RUNNER_TEMP/probe-local-auth.txt") |" >> "$RUNNER_TEMP/rows.md"
+          echo "::group::Server log, auth on"; docker logs rnvauth 2>&1 || true; echo "::endgroup::"
           exit "$rc"
 
       - name: Server log, and remove the container
@@ -239,22 +294,36 @@ jobs:
           # The stack accepts a tag for a pull request's plan alone: here, only a digest.
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $DIGEST" >&2; exit 1; }
           terraform -chdir=stack init -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET"
+          # D2: the function cannot name its own URL in the plan that makes it,
+          # so the URL is read from the state before the apply and given as
+          # auth_url. Codex #5: masked, whole and by its host, before anything
+          # here can print it; a value that is not this region's function URL
+          # is refused without being printed.
+          url=$(terraform -chdir=stack output -raw function_url 2>/dev/null) || url=""
+          [[ "$url" =~ ^https://([a-z0-9]+)\.lambda-url\.us-east-2\.on\.aws/$ ]] || {
+            echo "the stack's state holds no function URL to name as the audience (D2): auth on needs a function that exists" >&2; exit 1; }
+          url_id=${BASH_REMATCH[1]}
+          echo "::add-mask::$url_id"
+          echo "::add-mask::$url"
+          redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g" -e "s/$url_id/<url-id>/g"; }
+          export TF_VAR_auth_url="${url%/}"
           set +e
           terraform -chdir=stack apply -auto-approve -no-color -var "image=$DIGEST" > "$RUNNER_TEMP/apply.txt" 2>&1
           rc=$?
           set -e
-          # Codex #5: the function URL is masked before anything here can print it.
-          # The stack's output is sensitive, so the apply prints none; it is read
-          # from the state and masked, whole and by its host, before the apply's
-          # text reaches the log.
-          url=""
+          # The stack's output is sensitive, so the apply prints none. Read again
+          # after the apply: a replaced URL is not the one the function was just
+          # told is its audience (D2), so it is masked, then refused by name.
           if [ "$rc" -eq 0 ]; then
-            url=$(terraform -chdir=stack output -raw function_url)
-            [[ "$url" =~ ^https://([a-z0-9]+)\.lambda-url\.us-east-2\.on\.aws/$ ]] || { echo "the stack's function_url is not a function URL" >&2; exit 1; }
-            url_id=${BASH_REMATCH[1]}
-            echo "::add-mask::$url_id"
-            echo "::add-mask::$url"
-            redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g" -e "s/$url_id/<url-id>/g"; }
+            after=$(terraform -chdir=stack output -raw function_url)
+            if [ "$after" != "$url" ]; then
+              [[ "$after" =~ ^https://([a-z0-9]+)\. ]] && echo "::add-mask::${BASH_REMATCH[1]}"
+              echo "::add-mask::$after"
+              cat "$RUNNER_TEMP/apply.txt" | redact
+              echo "the apply replaced the function URL: the function names the old one as its audience (D2). Run this workflow again to apply the new one." >&2
+              echo "| Apply | **replaced the function URL**: run again (D2) |" >> "$RUNNER_TEMP/rows.md"
+              exit 1
+            fi
           fi
           cat "$RUNNER_TEMP/apply.txt"
           # The summary is not masked as the log is: the number, the name and the
@@ -271,48 +340,73 @@ jobs:
           } >> "$RUNNER_TEMP/details.md"
           [ "$rc" -eq 0 ] || exit "$rc"
           echo "FUNCTION_URL=$url" >> "$GITHUB_ENV"
+          echo "TF_VAR_auth_url=${url%/}" >> "$GITHUB_ENV"
           echo "| Function URL | not written here (D8): \`aws lambda get-function-url-config --function-name rnv-color-mcp-aws\` in CloudShell |" >> "$RUNNER_TEMP/rows.md"
 
-      # Decision 15, live. A new URL can answer 403 until its permissions take
-      # effect: that is waited past, and said if it happened. The first answer's
-      # seconds include the cold start (D2).
+      # Decision 15, live, with auth on (D5). A new URL can answer 403 until its
+      # permissions take effect: that is waited past, and said if it happened.
+      # The first answer's seconds include the cold start (D2).
       #
       # Session 4's D3: this step alone names the anchor it expects, on a line of
       # its own. Every other probe uses probe.py's default, so a wrong anchor
       # here passes every check before a merge and fails only after the apply
       # (the README's fourth sabotage run).
-      - name: Probe the function URL
+      #
+      # D3, D4: the one step given the signing key. It mints three tokens, each
+      # masked as soon as it exists and good for ten minutes, then drops the
+      # key from its environment. The probe's container is given the tokens
+      # alone, by name; the key reaches no container, file, log or summary. The
+      # tokens live in this step's shell and die with it.
+      - name: Probe the function URL, auth on, and compare its tools/list with the digest run locally
+        env:
+          RNV_AUTH_SIGNING_KEY: ${{ secrets.RNV_AUTH_SIGNING_KEY }}
         run: |
           set -euo pipefail
+          [ -n "$RNV_AUTH_SIGNING_KEY" ] || { echo "repository secret RNV_AUTH_SIGNING_KEY is not set" >&2; exit 1; }
+          resource="${FUNCTION_URL%/}/mcp"
+          mint() { bash aws/scripts/mint_token.sh "$AUTH_ISSUER" "$@" 3< <(printf '%s\n' "$RNV_AUTH_SIGNING_KEY"); }
+          RNV_PROBE_TOKEN_READ_WRITE=$(mint "$resource" read write); echo "::add-mask::$RNV_PROBE_TOKEN_READ_WRITE"
+          RNV_PROBE_TOKEN_READ=$(mint "$resource" read); echo "::add-mask::$RNV_PROBE_TOKEN_READ"
+          # Signed by the right key, for an audience that is not this function's.
+          RNV_PROBE_TOKEN_OTHER_AUDIENCE=$(mint https://other0000000000.lambda-url.us-east-2.on.aws/mcp read write)
+          echo "::add-mask::$RNV_PROBE_TOKEN_OTHER_AUDIENCE"
+          unset RNV_AUTH_SIGNING_KEY
+          export RNV_PROBE_TOKEN_READ_WRITE RNV_PROBE_TOKEN_READ RNV_PROBE_TOKEN_OTHER_AUDIENCE
+          tokens=(-e RNV_PROBE_TOKEN_READ_WRITE -e RNV_PROBE_TOKEN_READ -e RNV_PROBE_TOKEN_OTHER_AUDIENCE)
+          url_id=$(sed -E 's|^https://([a-z0-9]+)\..*$|\1|' <<<"$FUNCTION_URL")
+          # The summary is not masked as the log is: the URL's id is taken out by hand.
+          row() { sed -e "s/$url_id/<url-id>/g" -e 's/|/\\|/g'; }
+
           set +e
-          docker run --rm -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
+          docker run --rm -v "$PWD/aws/scripts:/scripts:ro" "${tokens[@]}" "$PROBE_RUNNER" \
             python /scripts/probe.py "$FUNCTION_URL" --wait 120 --timeout 40 --not-ready-status 403 \
+            --auth "$resource" \
             --expect-brand-gold '#d2bc93' \
             > "$RUNNER_TEMP/probe-live.txt" 2>&1
-          rc=$?
+          probe_rc=$?
+          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" -e RNV_PROBE_TOKEN_READ_WRITE "$PROBE_RUNNER" \
+            python /scripts/probe.py --compare-tools http://localhost:7861 "$FUNCTION_URL" \
+            --b-token-env RNV_PROBE_TOKEN_READ_WRITE \
+            > "$RUNNER_TEMP/compare.txt" 2>&1
+          compare_rc=$?
           set -e
           cat "$RUNNER_TEMP/probe-live.txt"
-          {
-            echo "| Probe, function URL | $(tail -n 1 "$RUNNER_TEMP/probe-live.txt") |"
-            echo "| First answer, function URL | $(grep -m1 -E '^probe: (first answer after|no answer within)' "$RUNNER_TEMP/probe-live.txt" | sed 's/^probe: //') |"
-            if grep -q '^probe: answered 403 until' "$RUNNER_TEMP/probe-live.txt"; then
-              echo "| Before it | $(grep -m1 '^probe: answered 403 until' "$RUNNER_TEMP/probe-live.txt" | sed 's/^probe: //') |"
-            fi
-          } >> "$RUNNER_TEMP/rows.md"
-          exit "$rc"
-
-      - name: tools/list, the function URL against the deployed digest run locally
-        run: |
-          set -euo pipefail
-          set +e
-          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" \
-            python /scripts/probe.py --compare-tools http://localhost:7861 "$FUNCTION_URL" \
-            > "$RUNNER_TEMP/compare.txt" 2>&1
-          rc=$?
-          set -e
           cat "$RUNNER_TEMP/compare.txt"
-          echo "| tools/list, URL and image | $(tail -n 1 "$RUNNER_TEMP/compare.txt" | sed 's/^tools\/list: //') |" >> "$RUNNER_TEMP/rows.md"
-          exit "$rc"
+          live="$RUNNER_TEMP/probe-live.txt"
+          {
+            echo "| Probe, function URL, auth on | $(tail -n 1 "$live" | row) |"
+            echo "| First answer, function URL | $(grep -m1 -E '^probe: (first answer after|no answer within)' "$live" | sed 's/^probe: //' | row) |"
+            if grep -q '^probe: answered 403 until' "$live"; then
+              echo "| Before it | $(grep -m1 '^probe: answered 403 until' "$live" | sed 's/^probe: //' | row) |"
+            fi
+            # L119: each of D5's cases on a row of its own.
+            for case in "no token" "GET /.well-known/oauth-protected-resource/mcp" "a read token" "a token for another audience"; do
+              line=$(grep -m1 -E "^(PASS|FAIL)  $case: " "$live" || echo "not run  $case: no line")
+              echo "| Auth, $case | $(sed -E 's/^(PASS|FAIL)  [^:]*: /\1: /' <<<"$line" | row) |"
+            done
+            echo "| tools/list, URL (read write token) and image | $(tail -n 1 "$RUNNER_TEMP/compare.txt" | sed 's/^tools\/list: //' | row) |"
+          } >> "$RUNNER_TEMP/rows.md"
+          [ "$probe_rc" -eq 0 ] && [ "$compare_rc" -eq 0 ]
 
       - name: Plan again, which must show no changes
         working-directory: aws

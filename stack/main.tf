@@ -1,6 +1,7 @@
 # What the stack makes, in us-east-2 (D1): the function from the ECR image by
-# digest, its function URL with no auth, the two permissions a new function URL
-# needs, and its log group. Everything else it uses was made by bootstrap and is
+# digest, with the server's own auth on (Session 6), its function URL with no
+# auth at AWS's level, the two permissions a new function URL needs, and its
+# log group. Everything else it uses was made by bootstrap and is
 # read here by name, never made: the ECR repository and the function's role.
 #
 # The deploy role may do exactly this and no more (bootstrap/iam.tf, "deploy").
@@ -31,16 +32,26 @@ locals {
     : "${local.repository_url}:${var.image}"
   )
 
-  # Decision 17's environment, exactly. The image sets the same values; they are
-  # set here too so the function's configuration says what it runs with.
+  # Decision 17's environment. The image sets the first five; they are set here
+  # too so the function's configuration says what it runs with.
   # AWS_LWA_INVOKE_MODE is left unset: the adapter's default is buffered. No
-  # HF_TOKEN and no RNV_AUTH* in v1.
+  # HF_TOKEN, ever (decision 6).
+  #
+  # Session 6's D1: the server's own auth, on. These are rnv-color-mcp's own
+  # variables (server.py, _build_auth), nothing new in it: a token must be
+  # signed by Chris's key (D3), for this function's URL. RNV_AUTH_ISSUER is
+  # left at the server's default, https://rnvizion.dev. The function URL stays
+  # public at AWS's level (NONE, below): the server refuses, not AWS.
   environment = {
     FASTMCP_STATELESS_HTTP       = "true"
     FASTMCP_JSON_RESPONSE        = "true"
     RNV_PALETTE_STORE            = "/tmp/palettes.json"
     PORT                         = "7860"
     AWS_LWA_READINESS_CHECK_PATH = "/.well-known/glama.json"
+    RNV_AUTH                     = "1"
+    RNV_AUTH_PUBLIC_KEY          = "${trimspace(replace(var.auth_public_key, "\r", ""))}\n"
+    RNV_AUTH_BASE_URL            = var.auth_url
+    RNV_AUTH_AUDIENCE            = "${var.auth_url}/mcp"
   }
 }
 
@@ -91,7 +102,11 @@ resource "aws_lambda_function" "app" {
   depends_on = [aws_cloudwatch_log_group.app]
 }
 
-# Public, no auth (decision 7), buffered (decision 17).
+# Public at AWS's level (decision 7), buffered (decision 17). Since Session 6
+# the server's own auth refuses a call without a token; AWS lets it through.
+# Replacing this resource makes a new URL, which the function's RNV_AUTH_*
+# would not name until the next apply (D2): the plan shows it, and the live
+# probe fails on the old audience.
 resource "aws_lambda_function_url" "app" {
   function_name      = aws_lambda_function.app.function_name
   authorization_type = "NONE"

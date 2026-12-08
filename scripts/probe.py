@@ -6,6 +6,7 @@ Probe a running rnv-color-mcp image from outside, the way Lambda will reach it.
     python scripts/probe.py https://<url-id>.lambda-url.us-east-2.on.aws --not-ready-status 403
     python scripts/probe.py --compare-tools http://localhost:7860 https://<url-id>.lambda-url.us-east-2.on.aws
     python scripts/probe.py --tool-changes http://localhost:7861 http://localhost:7860
+    python scripts/probe.py https://<url-id>.lambda-url.us-east-2.on.aws --auth https://<url-id>.lambda-url.us-east-2.on.aws/mcp
 
 Python 3.13, the standard library alone. Every request carries a Host that is
 not localhost: for a local address, a Lambda function URL's shape; for any
@@ -43,6 +44,21 @@ read, differences or not, and 2 when one could not be.
 
 convert_color('brand gold') passes only when every hex value its answer holds,
 each taken whole, is the expected one: '#d2bc9300' is not '#d2bc93'.
+
+--auth RESOURCE probes a server with its auth on (Session 6's D5). RESOURCE is
+the audience the tokens were minted for, the server's base and /mcp. The tokens
+come from the environment, never an argument: $RNV_PROBE_TOKEN_READ_WRITE
+(scopes read and write, for RESOURCE), $RNV_PROBE_TOKEN_READ (read alone, for
+RESOURCE) and $RNV_PROBE_TOKEN_OTHER_AUDIENCE (read and write, for any other
+audience). It probes four cases first: no token, 401 with `resource_metadata`
+in its challenge, naming the metadata at RESOURCE's base; the metadata, 200,
+naming RESOURCE; a read token, tools/list without save_palette; a token for
+another audience, 401. Then today's probe with the read-write token, the
+metadata's 200 in place of its 404: eleven in all. Every case is one a server
+with auth off fails, so --auth cannot pass against one. No token is printed.
+
+--b-token-env NAME, with --compare-tools, sends the token in $NAME to B alone:
+the function URL with auth on, against the same digest run locally with it off.
 """
 from __future__ import annotations
 
@@ -51,6 +67,7 @@ import difflib
 import http.client
 import ipaddress
 import json
+import os
 import re
 import sys
 import time
@@ -96,9 +113,14 @@ def _is_local(hostname: str) -> bool:
 
 
 class Client:
-    """One HTTP connection per request, a non-localhost Host on each."""
+    """One HTTP connection per request, a non-localhost Host on each.
 
-    def __init__(self, address: str, timeout: float, host: str | None = None):
+    With a token, every request carries it as a bearer token. The token is
+    never printed: no message here quotes a request, only what was answered.
+    """
+
+    def __init__(self, address: str, timeout: float, host: str | None = None,
+                 token: str | None = None):
         parts = urllib.parse.urlsplit(address)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError(f"address must be http(s)://host[:port], got {address!r}")
@@ -111,6 +133,12 @@ class Client:
             # A function URL routes by its Host: anything else never reaches it.
             host = PROBE_HOST if _is_local(parts.hostname) else parts.netloc
         self.host = host
+        self.token = token
+        self.address = address
+
+    def with_token(self, token: str | None) -> "Client":
+        """The same server, Host and timeout, with another token (or none)."""
+        return Client(self.address, self.timeout, self.host, token)
 
     def request(self, method: str, path: str, body: bytes | None = None,
                 headers: dict | None = None) -> tuple[int, dict, bytes]:
@@ -119,6 +147,8 @@ class Client:
         conn = cls(self.hostname, self.port, timeout=self.timeout)
         try:
             sent = {"Host": self.host}
+            if self.token:
+                sent["Authorization"] = f"Bearer {self.token}"
             sent.update(headers or {})
             conn.request(method, self.prefix + path, body=body, headers=sent)
             resp = conn.getresponse()
@@ -356,16 +386,124 @@ def probe_oauth_absent(c: Client) -> str:
     return "404 (auth off)"
 
 
-PROBES = [
-    ("initialize", probe_initialize),
-    ("tools/list", probe_tools_list),
-    ("two requests, no session id", probe_no_session),
-    ("convert_color('brand gold')", probe_convert_brand_gold),
-    ("save_palette", probe_save_palette),
-    ("GET /mcp", probe_get_mcp),
-    (f"GET {READY_PATH}", probe_glama),
-    (f"GET {OAUTH_PATH}", probe_oauth_absent),
-]
+# ---- auth on (Session 6's D5) ----------------------------------------------
+# Each case is one the server's auth must answer and an auth-off server cannot:
+# a server with auth off answers the token-less POST 200, serves no metadata,
+# shows a read token save_palette and takes any audience. So --auth cannot pass
+# against a server with auth off.
+
+class Auth:
+    """What --auth probes with: the resource (the audience tokens are minted
+    for, '<base>/mcp') and three tokens, each from the environment."""
+
+    def __init__(self, resource: str, read_write: str, read: str, other_audience: str):
+        self.resource = resource
+        self.read_write = read_write
+        self.read = read
+        self.other_audience = other_audience
+
+    @property
+    def metadata_url(self) -> str:
+        """Where the 401's challenge must point: RFC 9728's path, at the resource's base."""
+        return self.resource[: -len(MCP_PATH)] + OAUTH_PATH
+
+
+# The variables --auth reads its tokens from (D5): never an argument, so no
+# token is in a process's arguments or a workflow's text.
+TOKEN_ENV = {
+    "read_write": "RNV_PROBE_TOKEN_READ_WRITE",
+    "read": "RNV_PROBE_TOKEN_READ",
+    "other_audience": "RNV_PROBE_TOKEN_OTHER_AUDIENCE",
+}
+JWT_SHAPE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+RESOURCE_SHAPE = re.compile(r"https?://[^/\s?#]+/mcp")
+RESOURCE_METADATA = re.compile(r'resource_metadata="([^"]*)"')
+
+
+def _post_initialize(c: Client) -> tuple[int, dict, bytes]:
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": _initialize_params()}
+    return c.request("POST", MCP_PATH, json.dumps(msg).encode(),
+                     {"Content-Type": "application/json", "Accept": ACCEPT})
+
+
+def probe_no_token(c: Client, auth: Auth) -> str:
+    """No token: 401, and a challenge naming the protected-resource metadata."""
+    status, h, data = _post_initialize(c)
+    if status != 401:
+        raise ProbeError(f"POST {MCP_PATH} with no token answered {status}, expected 401: {_snippet(data)}")
+    challenge = h.get("www-authenticate", "")
+    if not challenge.lower().startswith("bearer"):
+        raise ProbeError(f"the 401's WWW-Authenticate is {challenge!r}, not a Bearer challenge")
+    m = RESOURCE_METADATA.search(challenge)
+    if m is None:
+        raise ProbeError(f"the 401's WWW-Authenticate names no resource_metadata: {challenge!r}")
+    if m.group(1) != auth.metadata_url:
+        raise ProbeError(f"the 401's resource_metadata is {m.group(1)!r}, expected {auth.metadata_url!r}")
+    return f"401, its challenge's resource_metadata is {OAUTH_PATH} at the resource's base"
+
+
+def probe_oauth_metadata(c: Client, auth: Auth) -> str:
+    """The metadata answers, with no token, and names the resource tokens are for."""
+    status, _, data = c.request("GET", OAUTH_PATH)
+    if status != 200:
+        raise ProbeError(f"GET {OAUTH_PATH} answered {status}, expected 200: {_snippet(data)}")
+    try:
+        body = json.loads(data)
+    except ValueError:
+        raise ProbeError(f"GET {OAUTH_PATH} answered 200 with JSON that does not parse")
+    resource = body.get("resource") if isinstance(body, dict) else None
+    if not isinstance(resource, str) or resource.rstrip("/") != auth.resource:
+        raise ProbeError(f"GET {OAUTH_PATH}: resource is {resource!r}, expected {auth.resource!r}")
+    return "200, naming the resource the tokens are minted for"
+
+
+def probe_read_token(c: Client) -> str:
+    """A read token lists the read tools, and save_palette is hidden from it."""
+    names = [t.get("name") for t in c.tools() if isinstance(t, dict)]
+    if "save_palette" in names:
+        raise ProbeError("a read token's tools/list includes save_palette, which needs write")
+    if "convert_color" not in names:
+        raise ProbeError("a read token's tools/list does not include convert_color")
+    return f"{len(names)} tools, convert_color among them, save_palette not"
+
+
+def probe_other_audience(c: Client) -> str:
+    """A token signed by the right key for another audience is refused."""
+    status, _, data = _post_initialize(c)
+    if status != 401:
+        raise ProbeError(f"POST {MCP_PATH} with a token for another audience answered {status}, "
+                         f"expected 401: {_snippet(data)}")
+    return "401"
+
+
+def _probes(c: Client, anon: Client, brand_gold: str, auth: Auth | None) -> list:
+    """[(name, thunk)]: auth off, today's eight; auth on, D5's four cases, then
+    today's probe with the read-write token (the metadata, 200, in place of 404).
+
+    GET /.well-known/glama.json always goes with no token: it is the adapter's
+    readiness path, and Lambda asks it with none.
+    """
+    probes = []
+    if auth is not None:
+        read, other = c.with_token(auth.read), c.with_token(auth.other_audience)
+        probes += [
+            ("no token", lambda: probe_no_token(anon, auth)),
+            (f"GET {OAUTH_PATH}", lambda: probe_oauth_metadata(anon, auth)),
+            ("a read token", lambda: probe_read_token(read)),
+            ("a token for another audience", lambda: probe_other_audience(other)),
+        ]
+    probes += [
+        ("initialize", lambda: probe_initialize(c)),
+        ("tools/list", lambda: probe_tools_list(c)),
+        ("two requests, no session id", lambda: probe_no_session(c)),
+        ("convert_color('brand gold')", lambda: probe_convert_brand_gold(c, brand_gold)),
+        ("save_palette", lambda: probe_save_palette(c)),
+        ("GET /mcp", lambda: probe_get_mcp(c)),
+        (f"GET {READY_PATH}", lambda: probe_glama(anon)),
+    ]
+    if auth is None:
+        probes.append((f"GET {OAUTH_PATH}", lambda: probe_oauth_absent(anon)))
+    return probes
 
 
 def wait_for_first_answer(c: Client, wait: float,
@@ -393,7 +531,7 @@ def wait_for_first_answer(c: Client, wait: float,
 
 
 def run(address: str, wait: float = 60.0, timeout: float = 15.0, out=None,
-        not_ready=(), brand_gold: str = BRAND_GOLD) -> int:
+        not_ready=(), brand_gold: str = BRAND_GOLD, auth: Auth | None = None) -> int:
     out = out or sys.stdout
     brand_gold = _hex_color(brand_gold)
 
@@ -401,27 +539,29 @@ def run(address: str, wait: float = 60.0, timeout: float = 15.0, out=None,
         print(line, file=out, flush=True)
 
     not_ready = frozenset(not_ready)
-    c = Client(address, timeout)
+    anon = Client(address, timeout)
+    c = anon.with_token(auth.read_write) if auth is not None else anon
+    probes = _probes(c, anon, brand_gold, auth)
     say(f"probe: {address} as Host {c.host}")
-    elapsed, last_not_ready = wait_for_first_answer(c, wait, not_ready)
+    if auth is not None:
+        say("probe: auth on, tokens from " + ", ".join(f"${v}" for v in TOKEN_ENV.values()))
+    # The wait asks the readiness path with no token, as the adapter does.
+    elapsed, last_not_ready = wait_for_first_answer(anon, wait, not_ready)
     passed = failed = 0
     if elapsed is None:
         say(f"probe: no answer within {wait:g}s")
         if last_not_ready is not None:
             say(f"probe: answered {_statuses(not_ready)} until {last_not_ready:.2f}s")
-        for name, _ in PROBES:
+        for name, _ in probes:
             say(f"FAIL  {name}: the server never answered")
             failed += 1
     else:
         say(f"probe: first answer after {elapsed:.2f}s")
         if last_not_ready is not None:
             say(f"probe: answered {_statuses(not_ready)} until {last_not_ready:.2f}s")
-        for name, fn in PROBES:
+        for name, fn in probes:
             try:
-                if fn is probe_convert_brand_gold:
-                    detail = fn(c, brand_gold)
-                else:
-                    detail = fn(c)
+                detail = fn()
             except ProbeError as e:
                 say(f"FAIL  {name}: {e}")
                 failed += 1
@@ -490,8 +630,13 @@ def tool_differences(a: list, b: list, a_label: str = "a", b_label: str = "b") -
 
 
 def compare(a_address: str, b_address: str, wait: float = 60.0, timeout: float = 15.0,
-            out=None, not_ready=()) -> int:
-    """0 when both answer tools/list with the same tools, 1 when they differ, 2 when one cannot be read."""
+            out=None, not_ready=(), b_token: str | None = None) -> int:
+    """0 when both answer tools/list with the same tools, 1 when they differ, 2 when one cannot be read.
+
+    b_token, when given, is sent to B alone: the function URL with auth on,
+    against the same digest run locally with auth off. A token that sees every
+    tool (read and write) is the like-for-like comparison.
+    """
     out = out or sys.stdout
 
     def say(line: str) -> None:
@@ -499,9 +644,9 @@ def compare(a_address: str, b_address: str, wait: float = 60.0, timeout: float =
 
     not_ready = frozenset(not_ready)
     listed = []
-    for label, address in (("a", a_address), ("b", b_address)):
-        c = Client(address, timeout)
-        say(f"tools/list: {label} is {address} as Host {c.host}")
+    for label, address, token in (("a", a_address, None), ("b", b_address, b_token)):
+        c = Client(address, timeout, token=token)
+        say(f"tools/list: {label} is {address} as Host {c.host}" + (", with a token" if token else ""))
         elapsed, _ = wait_for_first_answer(c, wait, not_ready)
         if elapsed is None:
             say(f"tools/list: {label} never answered within {wait:g}s")
@@ -626,6 +771,12 @@ def main(argv=None) -> int:
                     help="print, as Markdown, the tools added, removed and changed from OLD to NEW")
     ap.add_argument("--labels", nargs=2, metavar=("OLD", "NEW"), default=("old", "new"),
                     help="--tool-changes' names for OLD and NEW (default: old new)")
+    ap.add_argument("--auth", metavar="RESOURCE",
+                    help="probe with auth on (D5): RESOURCE is the audience tokens are minted for, "
+                         "<base>/mcp; the tokens are read from "
+                         + ", ".join(f"${v}" for v in TOKEN_ENV.values()))
+    ap.add_argument("--b-token-env", metavar="NAME",
+                    help="--compare-tools: the variable holding a token to send to B alone")
     args = ap.parse_args(argv)
     modes = [args.address is not None, args.compare_tools is not None, args.tool_changes is not None]
     if sum(modes) != 1:
@@ -634,14 +785,34 @@ def main(argv=None) -> int:
         brand_gold = _hex_color(args.expect_brand_gold)
     except ValueError as e:
         ap.error(str(e))
+    if args.auth is not None and args.address is None:
+        ap.error("--auth goes with an address alone")
+    if args.b_token_env is not None and args.compare_tools is None:
+        ap.error("--b-token-env goes with --compare-tools alone")
     if args.tool_changes:
         return changes(*args.tool_changes, wait=args.wait, timeout=args.timeout,
                        old_label=args.labels[0], new_label=args.labels[1])
     if args.compare_tools:
+        b_token = _token_from_env(ap, args.b_token_env) if args.b_token_env else None
         return compare(*args.compare_tools, wait=args.wait, timeout=args.timeout,
-                       not_ready=args.not_ready_status)
+                       not_ready=args.not_ready_status, b_token=b_token)
+    auth = None
+    if args.auth is not None:
+        if not RESOURCE_SHAPE.fullmatch(args.auth):
+            ap.error("--auth: RESOURCE must be http(s)://host[:port]/mcp")
+        auth = Auth(args.auth, **{k: _token_from_env(ap, v) for k, v in TOKEN_ENV.items()})
     return run(args.address, args.wait, args.timeout, not_ready=args.not_ready_status,
-               brand_gold=brand_gold)
+               brand_gold=brand_gold, auth=auth)
+
+
+def _token_from_env(ap: argparse.ArgumentParser, name: str) -> str:
+    """A token from the environment, or the parser's error naming the variable, never its value."""
+    value = os.environ.get(name, "").strip()
+    if not value:
+        ap.error(f"${name} is not set")
+    if not JWT_SHAPE.fullmatch(value):
+        ap.error(f"${name} does not hold a JWT (three base64url segments)")
+    return value
 
 
 if __name__ == "__main__":

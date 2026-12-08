@@ -10,13 +10,15 @@ This repository holds no server code. It builds `rnv-color-mcp` at the commit in
 |---|---|
 | `app/Dockerfile` | The image: `python:3.13-slim` by its index digest, the Lambda Web Adapter 1.1.0, `rnv-color-mcp` installed as root from the build context, and stateless JSON-response HTTP with palettes in `/tmp` |
 | `app/PIN` | The `rnv-color-mcp` commit the image is built from: one line, its first 7 characters, a space, then all 40 |
-| `scripts/probe.py` | Probes a running image from outside, using the standard library only. Prints one line per probe and ends with `probe: N passed, M failed`. With `--compare-tools A B` it compares two servers' `tools/list` instead |
+| `scripts/probe.py` | Probes a running image from outside, using the standard library only. Prints one line per probe and ends with `probe: N passed, M failed`. With `--auth RESOURCE` it probes the server's own auth as well, with tokens it reads from the environment. With `--compare-tools A B` it compares two servers' `tools/list` instead |
 | `scripts/test_probe.py` | The probe's tests, run against a stand-in server, showing that each probe can fail |
-| `.github/workflows/image.yml` | Runs on every pull request and every push to `main`: builds the image, runs it as Lambda would, tests the probe and probes the image. Where a pull request moves `app/PIN`, its summary also lists the tools the bump adds, removes and changes (information, not a gate) |
+| `scripts/mint_token.sh` | Mints a token for the server's own auth with `openssl` alone: RS256, ten minutes, the scopes it is given. The signing key is read from file descriptor 3, never an argument or a file |
+| `scripts/test_mint_token.sh` | The token script's tests, against keys they make and remove |
+| `.github/workflows/image.yml` | Runs on every pull request and every push to `main`: builds the image, runs it as Lambda would, tests the probe and the token script, and probes the image twice, auth off and auth on (against a key pair made in the job and thrown away). Where a pull request moves `app/PIN`, its summary also lists the tools the bump adds, removes and changes (information, not a gate) |
 | `bootstrap/` | The one configuration applied by hand: the state bucket, GitHub's OIDC provider, the plan, deploy and function roles, and the ECR repository. See *Bootstrap, once* |
 | `.github/workflows/pr.yml` | Runs on every pull request: `terraform fmt`, `init`, `validate` and `tflint` with no AWS access (`terraform`); `trivy config` in a job with no AWS and no token (`trivy`); then `terraform plan` of `bootstrap` and `stack` with the plan role over OIDC, no key stored anywhere (`plan`). `plan` runs only for a pull request from a branch of this repository that its owner opened and pushed; any other fails at its first step and says why |
 | `stack/` | The service: the Lambda function, its function URL, the URL's two permissions and its log group. See *The service* |
-| `.github/workflows/deploy.yml` | Runs on every push to `main`: builds and probes the image, pushes it, applies `stack/` with the deploy role, probes the live URL and plans again |
+| `.github/workflows/deploy.yml` | Runs on every push to `main`: builds and probes the image (auth off, then auth on with a thrown-away key), pushes it, applies `stack/` with the deploy role, probes the live URL with tokens it mints, and plans again |
 | `scripts/image_tag.sh` | Prints the image's tag: what it was built from |
 | `scripts/read_pin.sh` | The one reader of `app/PIN`: prints its short and full commit, or refuses the line and says why. `image.yml`, `deploy.yml` and `image_tag.sh` read the pin through it alone, so a line one of them refuses, all of them refuse |
 | `scripts/test_read_pin.sh` | The reader's tests, run by `image.yml` before it reads the pin |
@@ -36,10 +38,11 @@ docker rm -f rnvprobe
 
 The second line must print the commit in `app/PIN`. The container runs read-only, with `/tmp` as its only writable path, as a user that owns nothing in the image, as Lambda would run it. If that user cannot read what was installed as root, the probe fails.
 
-The probe's own tests need nothing but Python:
+The probe's own tests need nothing but Python, and the token script's need bash and `openssl` (Git Bash on Windows has both):
 
 ```
 python scripts/test_probe.py
+bash scripts/test_mint_token.sh
 ```
 
 ## How this image differs from rnv-color-mcp's own Dockerfile
@@ -119,30 +122,46 @@ Copied from `terraform output` in CloudShell straight into GitHub's repository s
 | `AWS_PLAN_ROLE_ARN` | `plan_role_arn` |
 | `AWS_DEPLOY_ROLE_ARN` | `deploy_role_arn` |
 
+Two more, for the server's own auth (Session 6), are not from Terraform. They are a key pair Chris makes on his own PC with `openssl` (RSA 2048), never in a dashboard or by an agent. Each file is pasted whole into its secret, and both files are deleted afterwards. The signing key is kept in his password manager if he keeps it anywhere:
+
+| Secret | What it is | Given to |
+|---|---|---|
+| `RNV_AUTH_PUBLIC_KEY` | `public.pem`, from `openssl pkey -in signing.pem -pubout` | the stack's input `auth_public_key`, in `pr.yml`'s `plan` and in `deploy.yml` |
+| `RNV_AUTH_SIGNING_KEY` | `signing.pem`, from `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` | **one step of `deploy.yml` alone**, *Probe the function URL, auth on*, which mints the live probe's tokens with it. Never `pr.yml` or `image.yml` |
+
+`stack/` refuses a public key that is not RSA 2048 in PEM, and its input is sensitive, so a signing key pasted into the wrong secret is refused without being printed.
+
 ## The service
 
 `stack/` makes, in us-east-2:
 
 - **the function** `rnv-color-mcp-aws`: the image from ECR **by digest**, `x86_64`, 1024 MB, a 30-second timeout, run as the role `rnv-color-mcp-aws-fn` (made by bootstrap, read here by name), with the same environment the image sets (stateless JSON-response HTTP, palettes in `/tmp`, port 7860, the adapter's readiness path). No reserved concurrency: the account's limit of 10 leaves none to reserve;
-- **its function URL**, auth `NONE`, buffered;
+- **the server's own auth, on** (Session 6): `RNV_AUTH=1`, `RNV_AUTH_PUBLIC_KEY`, and `RNV_AUTH_BASE_URL` and `RNV_AUTH_AUDIENCE` naming the function URL and that URL with `/mcp`. `RNV_AUTH_ISSUER` is left at the server's default, `https://rnvizion.dev`. These are `rnv-color-mcp`'s own variables. Every call to `/mcp` needs a token signed by Chris's key, for this URL. A `read` token sees every tool except `save_palette`, which needs `write`. The readiness path `/.well-known/glama.json` and the protected-resource metadata, `/.well-known/oauth-protected-resource/mcp`, answer with no token;
+- **its function URL**, auth `NONE` at AWS's level, buffered. Anyone can reach it, and the server refuses a call that has no token;
 - **the two permissions** a new function URL needs, or callers get 403: anyone may call the URL while its auth type is `NONE`, and anyone may invoke the function **only through the URL**;
 - **its log group** `/aws/lambda/rnv-color-mcp-aws`, kept 14 days, made before the function so Lambda never makes it.
 
-Its state is `stack/terraform.tfstate` in the state bucket, locked while it changes. It takes one variable, `image`: the digest the function runs. The workflows give it, and it is never written in a file.
+Its state is `stack/terraform.tfstate` in the state bucket, locked while it changes. It takes three variables, which the workflows give and which are never written in a file:
+
+- `image`, the digest the function runs;
+- `auth_public_key`, from the secret `RNV_AUTH_PUBLIC_KEY`;
+- `auth_url`, the function URL without its trailing slash.
+
+The function cannot name its own URL in the plan that makes the URL, so the workflows read `function_url` from the stack's state before they plan or apply, mask it, and pass it as `auth_url`. The URL lasts as long as its resource is not replaced. If a change would replace it, the plan says so. The deploy run then refuses after the apply, and a second run applies the new URL. Because of this, the workflows need a function URL in the state: after a teardown, the stack cannot be deployed again by them as it stands. `auth_url` and `auth_public_key` are sensitive, so a plan names the four `RNV_AUTH*` variables and prints none of their values except `RNV_AUTH`'s `1`.
 
 ### How a merge deploys it
 
 A merge to `main` runs `deploy.yml`. It runs one deploy at a time and never cancels one that is in progress. The run:
 
-1. clones `rnv-color-mcp` at the commit in `app/PIN`, builds the image, runs it read-only as Lambda would, and probes it. If any probe fails, nothing reaches AWS;
+1. clones `rnv-color-mcp` at the commit in `app/PIN`, builds the image, runs it read-only as Lambda would, and probes it. Then it runs the same image with auth on, against a key pair made in that step and removed by it, and probes it with `--auth`. If any probe fails, nothing reaches AWS;
 2. names the image by what it was built from, `<the pin's first 12>-<the Dockerfile's SHA-256, its first 12>` (`scripts/image_tag.sh`). If ECR already holds that tag, the image is not pushed again: tags are immutable, so that tag is already this pin and this Dockerfile. Otherwise it pushes the tag. Either way it deploys **the digest ECR reports for the tag**;
 3. pulls that digest from ECR, runs it read-only as Lambda would, and probes it. The tag binds the pin and the Dockerfile, not the bytes they build, so the digest is probed itself whether or not this run pushed it. If any probe fails, nothing is applied;
-4. applies `stack/` with the deploy role;
-5. runs `scripts/probe.py` against the function URL. It waits past a 403 while a new URL's permissions take effect;
-6. compares the `tools/list` of the digest running locally with the URL's: names, descriptions and input schemas. Any difference fails the run;
+4. reads the function URL from the stack's state, then applies `stack/` with the deploy role, naming that URL as the function's audience. If the apply replaced the URL, the run fails and says so;
+5. mints three tokens with `scripts/mint_token.sh` and the signing key, each good for ten minutes and masked as soon as it exists: `read write` and `read` for this URL, and `read write` for another URL. Then it runs `scripts/probe.py --auth` against the function URL. It waits past a 403 while a new URL's permissions take effect;
+6. compares the `tools/list` of the digest running locally, auth off, with the URL's, asked with the `read write` token: names, descriptions and input schemas. Any difference fails the run;
 7. plans `stack/` again, which must show no changes.
 
-On a pull request, `pr.yml` plans `stack/` against the image the merge would deploy. If ECR holds this commit's tag, it plans against that image. If not (a new pin or a new Dockerfile), it plans against the image deployed now. Before the first deploy, it plans against the tag the merge will push. The plan's summary says which of the three it used. The plan role reads the state, and the plan runs the pull request's own Terraform, so `plan` runs only for the owner's own pull request from a branch here (above).
+On a pull request, `pr.yml` plans `stack/` against the image the merge would deploy, with the function URL read from the state as `auth_url`. If ECR holds this commit's tag, it plans against that image. If not (a new pin or a new Dockerfile), it plans against the image deployed now. Before the first deploy, it plans against the tag the merge will push. The plan's summary says which of the three it used. The plan role reads the state, and the plan runs the pull request's own Terraform, so `plan` runs only for the owner's own pull request from a branch here (above).
 
 ### How to read the deploy run
 
@@ -151,15 +170,22 @@ Open the newest run of `deploy.yml` on `main`. Its summary is a table:
 | Row | What it should say |
 |---|---|
 | Image tag | the tag above |
-| Probe, the image built here, before AWS | `probe: 8 passed, 0 failed` |
+| Probe, the image built here, before AWS | `probe: 8 passed, 0 failed` (auth off) |
+| Probe, the image built here, auth on, a key thrown away | `probe: 11 passed, 0 failed` |
 | Digest deployed | `sha256:...`, and whether this run pushed it |
-| Probe, the digest to deploy, before the apply | `probe: 8 passed, 0 failed` |
+| Probe, the digest to deploy, before the apply | `probe: 8 passed, 0 failed` (auth off) |
 | Apply | `applied` |
 | Function URL | *not written here*, and where to read it |
-| Probe, function URL | `probe: 8 passed, 0 failed` |
+| Probe, function URL, auth on | `probe: 11 passed, 0 failed` |
 | First answer, function URL | `first answer after N.NNs`: the cold start, the first request after a deploy |
-| tools/list, URL and image | `the same (N tools)` |
+| Auth, no token | `PASS: 401`, its challenge's `resource_metadata` naming the metadata at this URL |
+| Auth, GET /.well-known/oauth-protected-resource/mcp | `PASS: 200`, naming the resource the tokens are minted for |
+| Auth, a read token | `PASS: N tools, convert_color among them, save_palette not` |
+| Auth, a token for another audience | `PASS: 401` |
+| tools/list, URL (read write token) and image | `the same (N tools)` |
 | Second plan | `No changes. Your infrastructure matches the configuration.` |
+
+With auth on, the probe's eleven are D5's four cases above, then today's probe with the `read write` token: the metadata's 200 stands where auth off has its 404. Every one of the four fails against a server with auth off, so the probe cannot pass if auth is off.
 
 Under the table are the apply's and the second plan's output, with the account's number, the state bucket's name and the URL's id replaced by `<account>`, `<state-bucket>` and `<url-id>`. The digest and the tag carry none of them.
 
@@ -182,7 +208,7 @@ The build plan's decisions as built, and the session that built each. Where what
 | 4 | Compute | Lambda, from a container image, with the Lambda Web Adapter (1.1.0, by digest), behind a function URL | 1, 3 |
 | 5 | The server's code | Unchanged: `python server.py`, with `FASTMCP_STATELESS_HTTP` and `FASTMCP_JSON_RESPONSE` set in the environment | 1 |
 | 6 | Palettes | In `/tmp`, with no Hugging Face token: every save answers `durable: false` | 1 |
-| 7 | Auth | Off, as on the Space. Turning it on is Session 5, optional | 3 |
+| 7 | Auth | The server's own auth is **on** (the build plan's Phase 5): a token signed by Chris's key, for the function URL. The function URL stays `NONE` at AWS's level, so the server refuses, not AWS. Tokens for the probe are minted in the deploy run and last ten minutes | 3, 6 |
 | 8 | Terraform state | One S3 bucket for `bootstrap/` and `stack/`, versioned, private, TLS only, locked with `use_lockfile`. Encrypted with S3's own keys (SSE-S3), not a KMS key: see *trivy's one exception* below | 2 |
 | 9 | CI's access to AWS | GitHub OIDC, no stored key. The plan role is trusted by this repository's pull requests (and plans only the owner's own, from a branch here); the deploy role by `main` alone, protected before the role existed | 2, 3 |
 | 10 | Third-party actions | None in any workflow, which is stricter than the plan's *pinned to a full commit SHA*. `trivy` runs in a job with no `id-token` and no AWS | 2, 4 |
@@ -192,7 +218,7 @@ The build plan's decisions as built, and the session that built each. Where what
 | 14 | The account's details | Repository **secrets**, not variables as the plan first said, and masked in every log | 3 |
 | 15 | What the probe asserts | What the server is, not how many tools it has: the URL's `tools/list` against the same digest run locally; `convert_color("brand gold")` answers `#d2bc93`; `save_palette` answers `durable: false`; requests with no session; three paths' statuses | 1, 3 |
 | 16 | How the pin moves | By a pull request alone (*How to move the pin*). (b) Every pull request builds the image at the pin and probes it as Lambda would run it; (d) a pull request that moves the pin also prints the tools it adds, removes and changes, which is information and not a gate | 3, 4 |
-| 17 | The function's environment | As the image sets it: the two FastMCP settings, palettes in `/tmp`, port 7860, the adapter's readiness path `/.well-known/glama.json`, buffered invoke mode | 1, 3 |
+| 17 | The function's environment | As the image sets it: the two FastMCP settings, palettes in `/tmp`, port 7860, the adapter's readiness path `/.well-known/glama.json`, buffered invoke mode. Since Session 6, also `RNV_AUTH`, `RNV_AUTH_PUBLIC_KEY`, `RNV_AUTH_BASE_URL` and `RNV_AUTH_AUDIENCE` | 1, 3, 6 |
 
 Session 4 added these to the gates:
 
@@ -228,10 +254,12 @@ export PATH=~/bin:$PATH TF_DATA_DIR=/tmp/tf-stack
 B=<the state bucket, from the repository secret TF_STATE_BUCKET>
 git clone -q https://github.com/RNVizion/rnv-color-mcp-aws && cd rnv-color-mcp-aws/stack
 terraform init -input=false -backend-config="bucket=$B"
-terraform destroy -input=false -var "image=$(terraform output -raw image_digest)"
+terraform destroy -input=false -var "image=$(terraform output -raw image_digest)" \
+  -var "auth_url=$(terraform output -raw function_url | sed 's:/$::')" \
+  -var "auth_public_key=$(aws lambda get-function-configuration --function-name rnv-color-mcp-aws --region us-east-2 --query Environment.Variables.RNV_AUTH_PUBLIC_KEY --output text)"
 ```
 
-The plan must **destroy** the function, its URL, its two permissions and its log group, and nothing else. The function URL stops answering.
+The two `auth_` values are only there because the stack requires them. A destroy does not use them. The plan must **destroy** the function, its URL, its two permissions and its log group, and nothing else. The function URL stops answering.
 
 Then bootstrap. Its state lives in the bucket it destroys, so the state is moved out of the bucket first, then the bucket and the ECR repository are emptied, since neither is destroyed while it holds anything:
 
@@ -249,7 +277,7 @@ aws s3api delete-objects --bucket "$B" --delete file://versions.json
 terraform destroy -input=false
 ```
 
-The plan must **destroy** everything *Bootstrap, once* lists, and nothing else. If ECR holds no image, skip its two lines. Afterwards, delete the three repository secrets. The budget, the root user's MFA and the account stay, because they were never Terraform's.
+The plan must **destroy** everything *Bootstrap, once* lists, and nothing else. If ECR holds no image, skip its two lines. Afterwards, delete the five repository secrets. The budget, the root user's MFA and the account stay, because they were never Terraform's.
 
 Do this at the first of AWS's emails before the free plan ends, unless the account is upgraded instead.
 

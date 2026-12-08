@@ -63,6 +63,34 @@ TOOLS = [
 ]
 
 
+# Auth on (D5). The stand-in does not verify signatures: what it stands in for
+# here is what the server answers each kind of token, not the crypto, which is
+# mint_token.sh's tests' and the image's auth-on run's to show.
+RESOURCE = "https://probe0000000000.lambda-url.us-east-2.on.aws/mcp"
+OTHER_RESOURCE = "https://other0000000000.lambda-url.us-east-2.on.aws/mcp"
+TOKEN_RW = "aGVhZGVy.cmVhZCB3cml0ZQ.c2lnLXJ3"
+TOKEN_READ = "aGVhZGVy.cmVhZA.c2lnLXJlYWQ"
+TOKEN_OTHER = "aGVhZGVy.b3RoZXI.c2lnLW90aGVy"
+STAND_IN_TOKENS = {
+    TOKEN_RW: (RESOURCE, ["read", "write"]),
+    TOKEN_READ: (RESOURCE, ["read"]),
+    TOKEN_OTHER: (OTHER_RESOURCE, ["read", "write"]),
+}
+AUTH_PROBE_NAMES = [
+    "no token",
+    "GET /.well-known/oauth-protected-resource/mcp",
+    "a read token",
+    "a token for another audience",
+    "initialize",
+    "tools/list",
+    "two requests, no session id",
+    "convert_color('brand gold')",
+    "save_palette",
+    "GET /mcp",
+    "GET /.well-known/glama.json",
+]
+
+
 class StandIn(BaseHTTPRequestHandler):
     """rnv-color-mcp as the image should run it; `faults` breaks one thing at a time."""
 
@@ -84,6 +112,36 @@ class StandIn(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    # ---- auth on, as rnv-color-mcp's RemoteAuthProvider answers (D5) ----
+    @property
+    def auth(self):
+        return self.server.auth
+
+    def _scopes(self):
+        """The bearer token's scopes when it is good for this resource; None when not."""
+        got = self.headers.get("Authorization", "")
+        self.server.tokens_seen.append(got.removeprefix("Bearer "))
+        if not got.startswith("Bearer "):
+            return None
+        found = STAND_IN_TOKENS.get(got.removeprefix("Bearer "))
+        if found is None:
+            return None
+        audience, scopes = found
+        if audience != self.auth and "audience_unchecked" not in self.faults:
+            return None
+        return scopes
+
+    def _challenge(self):
+        base = self.auth[: -len("/mcp")]
+        metadata = base + "/.well-known/oauth-protected-resource/mcp"
+        if "challenge_other_metadata" in self.faults:
+            metadata = "https://elsewhere.invalid/.well-known/oauth-protected-resource/mcp"
+        challenge = 'Bearer error="invalid_token", error_description="Authentication required"'
+        if "no_resource_metadata" not in self.faults:
+            challenge += f', resource_metadata="{metadata}"'
+        self._send(401, b'{"error":"invalid_token","error_description":"Authentication required"}',
+                   headers={"WWW-Authenticate": challenge})
+
     def _host_ok(self):
         self.server.hosts.append(self.headers.get("Host", ""))
         if time.monotonic() < self.server.forbid_until:
@@ -100,6 +158,23 @@ class StandIn(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._host_ok():
             return
+        if self.auth:
+            needs_token = self.path == "/mcp" or (
+                self.path == "/.well-known/glama.json" and "glama_needs_token" in self.faults)
+            if needs_token and self._scopes() is None:
+                self._challenge()
+                return
+            if self.path == "/.well-known/oauth-protected-resource/mcp":
+                resource = ("https://elsewhere.invalid/mcp" if "metadata_other_resource" in self.faults
+                            else self.auth + "/" if "metadata_trailing_slash" in self.faults
+                            else self.auth)
+                self._send(200, json.dumps({
+                    "resource": resource,
+                    "authorization_servers": ["https://rnvizion.dev/"],
+                    "scopes_supported": ["read", "write"],
+                    "bearer_methods_supported": ["header"],
+                }).encode())
+                return
         if self.path == "/mcp":
             if "get_mcp_400" in self.faults:
                 self._send(400, b'{"error":"Bad Request: Missing session ID"}')
@@ -125,6 +200,12 @@ class StandIn(BaseHTTPRequestHandler):
         if self.path != "/mcp":
             self._send(404, b"Not Found", "text/plain")
             return
+        scopes = None
+        if self.auth:
+            scopes = self._scopes()
+            if scopes is None:
+                self._challenge()
+                return
         accept = self.headers.get("Accept", "")
         if "application/json" not in accept or "text/event-stream" not in accept:
             self._send(406, b'{"error":"Not Acceptable"}')
@@ -143,6 +224,12 @@ class StandIn(BaseHTTPRequestHandler):
             self._send(500, b'{"detail":"SECRET-IN-BODY"}')
             return
         answer = self._answer(method, msg.get("params") or {})
+        # A tool whose scopes the token lacks is hidden, not refused (FastMCP's
+        # component auth; Credentials rev 26, Gotchas).
+        if (scopes is not None and "write" not in scopes and method == "tools/list"
+                and "read_sees_save" not in self.faults):
+            answer["result"]["tools"] = [t for t in answer["result"]["tools"]
+                                         if t["name"] != "save_palette"]
         if "error" in answer:
             payload = {"jsonrpc": "2.0", "id": rid, "error": answer["error"]}
         else:
@@ -225,9 +312,11 @@ def _free_port():
 
 
 class Server:
-    def __init__(self, faults=(), port=0, forbid_for=0.0):
+    def __init__(self, faults=(), port=0, forbid_for=0.0, auth=None):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", port), StandIn)
         self.httpd.faults = set(faults)
+        self.httpd.auth = auth  # the resource ('<base>/mcp') when auth is on
+        self.httpd.tokens_seen = []
         self.httpd.hosts = []
         self.httpd.forbid_until = time.monotonic() + forbid_for
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -239,6 +328,10 @@ class Server:
     @property
     def hosts(self):
         return self.httpd.hosts
+
+    @property
+    def tokens_seen(self):
+        return self.httpd.tokens_seen
 
     def __enter__(self):
         self.thread.start()
@@ -701,6 +794,227 @@ class TestToolChanges(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("could not be read (`tools/list answered 500`)", out.getvalue())
         self.assertNotIn("SECRET", out.getvalue())
+
+
+def _auth(read_write=TOKEN_RW, read=TOKEN_READ, other=TOKEN_OTHER, resource=RESOURCE):
+    return probe.Auth(resource, read_write, read, other)
+
+
+def run_auth_probe(address, auth=None, wait=5.0):
+    out = io.StringIO()
+    code = probe.run(address, wait=wait, timeout=5.0, out=out, auth=auth or _auth())
+    return code, out.getvalue().splitlines()
+
+
+class TestAuth(unittest.TestCase):
+    """Session 6's D5: the server's own auth, on."""
+
+    def check(self, faults, probe_name, message, server_auth=RESOURCE):
+        """One fault: that case fails with its own message, and every other passes."""
+        with Server(faults, auth=server_auth) as s:
+            code, lines = run_auth_probe(s.address)
+        r = results(lines)
+        self.assertEqual(list(r), AUTH_PROBE_NAMES, lines)
+        verdict, detail = r[probe_name]
+        self.assertEqual(verdict, "FAIL", lines)
+        self.assertIn(message, detail)
+        self.assertEqual([n for n, (v, _) in r.items() if v == "FAIL"], [probe_name], lines)
+        self.assertEqual(lines[-1], "probe: 10 passed, 1 failed")
+        self.assertEqual(code, 1)
+
+    def test_all_pass_against_a_server_with_auth_on(self):
+        with Server(auth=RESOURCE) as s:
+            code, lines = run_auth_probe(s.address)
+        r = results(lines)
+        self.assertEqual(list(r), AUTH_PROBE_NAMES, lines)
+        self.assertEqual({v for v, _ in r.values()}, {"PASS"}, lines)
+        self.assertEqual(lines[-1], "probe: 11 passed, 0 failed")
+        self.assertEqual(code, 0)
+        self.assertEqual(r["a read token"][1], "4 tools, convert_color among them, save_palette not")
+        self.assertEqual(r["a token for another audience"][1], "401")
+        self.assertEqual(r["GET /.well-known/oauth-protected-resource/mcp"][1],
+                         "200, naming the resource the tokens are minted for")
+        self.assertIn("probe: auth on, tokens from $RNV_PROBE_TOKEN_READ_WRITE, "
+                      "$RNV_PROBE_TOKEN_READ, $RNV_PROBE_TOKEN_OTHER_AUDIENCE", lines)
+
+    def test_each_token_is_sent_and_none_is_printed(self):
+        with Server(auth=RESOURCE) as s:
+            _, lines = run_auth_probe(s.address)
+        for token in (TOKEN_RW, TOKEN_READ, TOKEN_OTHER):
+            self.assertIn(token, s.tokens_seen)
+            for line in lines:
+                self.assertNotIn(token, line)
+        # the no-token case sent none
+        self.assertIn("", s.tokens_seen)
+
+    def test_cannot_pass_with_auth_off(self):
+        # D7: a server with auth off fails every auth case, each for its own reason.
+        with Server() as s:
+            code, lines = run_auth_probe(s.address)
+        r = results(lines)
+        self.assertEqual(code, 1)
+        self.assertEqual([n for n, (v, _) in r.items() if v == "FAIL"], AUTH_PROBE_NAMES[:4], lines)
+        self.assertIn("POST /mcp with no token answered 200, expected 401", r["no token"][1])
+        self.assertIn("answered 404, expected 200",
+                      r["GET /.well-known/oauth-protected-resource/mcp"][1])
+        self.assertIn("a read token's tools/list includes save_palette", r["a read token"][1])
+        self.assertIn("with a token for another audience answered 200, expected 401",
+                      r["a token for another audience"][1])
+        self.assertEqual(lines[-1], "probe: 7 passed, 4 failed")
+
+    def test_auth_off_probe_against_auth_on_fails(self):
+        # Today's probe, with no token, cannot pass against the server with auth on.
+        with Server(auth=RESOURCE) as s:
+            code, lines = run_probe(s.address)
+        self.assertEqual(code, 1)
+        self.assertIn("initialize answered 401", results(lines)["initialize"][1])
+
+    def test_no_resource_metadata_in_the_challenge(self):
+        self.check({"no_resource_metadata"}, "no token",
+                   "the 401's WWW-Authenticate names no resource_metadata")
+
+    def test_resource_metadata_elsewhere(self):
+        self.check({"challenge_other_metadata"}, "no token",
+                   "the 401's resource_metadata is 'https://elsewhere.invalid/.well-known/"
+                   "oauth-protected-resource/mcp', expected 'https://probe0000000000.lambda-url."
+                   "us-east-2.on.aws/.well-known/oauth-protected-resource/mcp'")
+
+    def test_metadata_names_another_resource(self):
+        self.check({"metadata_other_resource"}, "GET /.well-known/oauth-protected-resource/mcp",
+                   "resource is 'https://elsewhere.invalid/mcp', expected "
+                   "'https://probe0000000000.lambda-url.us-east-2.on.aws/mcp'")
+
+    def test_a_read_token_sees_save_palette(self):
+        self.check({"read_sees_save"}, "a read token",
+                   "a read token's tools/list includes save_palette, which needs write")
+
+    def test_the_audience_is_not_checked(self):
+        self.check({"audience_unchecked"}, "a token for another audience",
+                   "POST /mcp with a token for another audience answered 200, expected 401")
+
+    def test_the_readiness_path_needs_a_token(self):
+        self.check({"glama_needs_token"}, "GET /.well-known/glama.json",
+                   "GET /.well-known/glama.json answered 401, expected 200")
+
+    def test_the_server_expects_another_audience(self):
+        # Tokens minted for one URL, the server configured for another (D2's
+        # replaced URL): every token is refused, and the no-token case names it.
+        with Server(auth=OTHER_RESOURCE) as s:
+            code, lines = run_auth_probe(s.address)
+        r = results(lines)
+        self.assertEqual(code, 1)
+        self.assertEqual(r["no token"][0], "FAIL")
+        self.assertIn("initialize answered 401", r["initialize"][1])
+
+    def test_a_metadata_resource_with_a_trailing_slash_is_the_same(self):
+        with Server({"metadata_trailing_slash"}, auth=RESOURCE) as s:
+            code, lines = run_auth_probe(s.address)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(lines[-1], "probe: 11 passed, 0 failed")
+
+    def test_never_answers_fails_all_eleven(self):
+        code, lines = run_auth_probe(f"http://127.0.0.1:{_free_port()}", wait=1.0)
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[-1], "probe: 0 passed, 11 failed")
+
+
+class TestAuthAsAScript(unittest.TestCase):
+    """--auth through the entry point: the tokens from the environment alone."""
+
+    ENV = {"RNV_PROBE_TOKEN_READ_WRITE": TOKEN_RW, "RNV_PROBE_TOKEN_READ": TOKEN_READ,
+           "RNV_PROBE_TOKEN_OTHER_AUDIENCE": TOKEN_OTHER}
+
+    def script(self, *args, env=None):
+        base = {k: v for k, v in os.environ.items() if not k.startswith("RNV_PROBE_TOKEN_")}
+        base.update(env or {})
+        return subprocess.run([sys.executable, "-B", os.path.join(HERE, "probe.py"), *args],
+                              capture_output=True, text=True, timeout=60, env=base)
+
+    def test_exit_0_with_auth_on(self):
+        with Server(auth=RESOURCE) as s:
+            p = self.script(s.address, "--wait", "10", "--auth", RESOURCE, env=self.ENV)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.splitlines()[-1], "probe: 11 passed, 0 failed")
+        for token in self.ENV.values():
+            self.assertNotIn(token, p.stdout + p.stderr)
+
+    def test_exit_1_with_auth_off(self):
+        with Server() as s:
+            p = self.script(s.address, "--wait", "10", "--auth", RESOURCE, env=self.ENV)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.splitlines()[-1], "probe: 7 passed, 4 failed")
+
+    def test_each_token_variable_is_required_by_name(self):
+        for missing in self.ENV:
+            env = {k: v for k, v in self.ENV.items() if k != missing}
+            p = self.script("http://127.0.0.1:9", "--auth", RESOURCE, env=env)
+            self.assertEqual(p.returncode, 2, missing)
+            self.assertIn(f"${missing} is not set", p.stderr)
+
+    def test_a_variable_that_holds_no_jwt_is_refused_without_its_value(self):
+        env = dict(self.ENV, RNV_PROBE_TOKEN_READ="not-a-token-SECRET")
+        p = self.script("http://127.0.0.1:9", "--auth", RESOURCE, env=env)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("$RNV_PROBE_TOKEN_READ does not hold a JWT", p.stderr)
+        self.assertNotIn("SECRET", p.stderr)
+
+    def test_the_resource_must_end_in_mcp(self):
+        for bad in ("https://probe0000000000.lambda-url.us-east-2.on.aws",
+                    "https://probe0000000000.lambda-url.us-east-2.on.aws/mcp/",
+                    "probe0000000000.lambda-url.us-east-2.on.aws/mcp"):
+            p = self.script("http://127.0.0.1:9", "--auth", bad, env=self.ENV)
+            self.assertEqual(p.returncode, 2, bad)
+            self.assertIn("RESOURCE must be http(s)://host[:port]/mcp", p.stderr)
+
+    def test_auth_goes_with_an_address_alone(self):
+        p = self.script("--compare-tools", "http://a", "http://b", "--auth", RESOURCE, env=self.ENV)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--auth goes with an address alone", p.stderr)
+
+    def test_b_token_env_goes_with_compare_alone(self):
+        p = self.script("http://127.0.0.1:9", "--b-token-env", "RNV_PROBE_TOKEN_READ_WRITE",
+                        env=self.ENV)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--b-token-env goes with --compare-tools alone", p.stderr)
+
+
+class TestCompareWithAuth(unittest.TestCase):
+    """deploy.yml's comparison: the digest locally with auth off, the URL with it on."""
+
+    def test_a_read_write_token_sees_the_same_tools(self):
+        with Server() as a, Server(auth=RESOURCE) as b:
+            out = io.StringIO()
+            code = probe.compare(a.address, b.address, wait=5.0, timeout=5.0, out=out, b_token=TOKEN_RW)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(lines[-1], "tools/list: the same (5 tools)")
+        self.assertNotIn(TOKEN_RW, out.getvalue())
+        self.assertIn(TOKEN_RW, b.tokens_seen)
+        self.assertNotIn(TOKEN_RW, a.tokens_seen)
+
+    def test_a_read_token_does_not(self):
+        with Server() as a, Server(auth=RESOURCE) as b:
+            out = io.StringIO()
+            code = probe.compare(a.address, b.address, wait=5.0, timeout=5.0, out=out, b_token=TOKEN_READ)
+        self.assertEqual(code, 1)
+        self.assertIn("only at a: save_palette", out.getvalue())
+
+    def test_no_token_is_not_compared(self):
+        with Server() as a, Server(auth=RESOURCE) as b:
+            out = io.StringIO()
+            code = probe.compare(a.address, b.address, wait=5.0, timeout=5.0, out=out)
+        self.assertEqual(code, 2)
+        self.assertIn("tools/list: b could not be read: tools/list answered 401", out.getvalue())
+
+    def test_through_the_script(self):
+        with Server() as a, Server(auth=RESOURCE) as b:
+            env = dict(os.environ, RNV_PROBE_TOKEN_READ_WRITE=TOKEN_RW)
+            p = subprocess.run([sys.executable, "-B", os.path.join(HERE, "probe.py"), "--compare-tools",
+                                a.address, b.address, "--b-token-env", "RNV_PROBE_TOKEN_READ_WRITE"],
+                               capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.splitlines()[-1], "tools/list: the same (5 tools)")
+        self.assertNotIn(TOKEN_RW, p.stdout + p.stderr)
 
 
 if __name__ == "__main__":

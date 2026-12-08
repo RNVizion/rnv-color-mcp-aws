@@ -13,7 +13,11 @@
 # read-only as a user that owns nothing in it (--user 993:990, as Lambda runs a
 # function as a user of its own), with /tmp its one writable path.
 
-FROM python:3.13-slim
+# The base, pinned by its index digest (Session 5's D1), read by Chris from
+# Docker Hub's page for the tag, not by the run that builds: the tag names it,
+# the digest is what is pulled, as the adapter's below. The same index as the
+# probe's runner in image.yml and deploy.yml.
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 # The Lambda Web Adapter (D3), pinned by the digest Session 1's build showed (Y6):
 # the tag names it, the digest is what is pulled.

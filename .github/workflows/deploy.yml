@@ -31,6 +31,9 @@ concurrency:
 
 env:
   TF_VERSION: 1.17.2
+  # Amendment A, A2: the zip's SHA-256, pinned here as well as checked against
+  # the signed sums, so a re-signed sums file alone cannot pass another zip.
+  TF_ZIP_SHA256: e6f16b2f0b137ee5729caa8c4e79a3bae4ee261acd198a1fcfa8584a6296605b
   # HashiCorp's release key, primary key fingerprint.
   HASHICORP_KEY_FPR: C874011F0AB405110D02105534365D9472D7468F
   AWS_REGION: us-east-2
@@ -90,12 +93,12 @@ jobs:
       - name: Clone rnv-color-mcp at app/PIN
         run: |
           set -euo pipefail
-          read -r short full < aws/app/PIN || true
-          test -n "$short"
-          # The tag is made from the full commit (D4), so here it is required.
-          [[ "${full:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "app/PIN has no full 40-character commit" >&2; exit 1; }
+          # Read by scripts/read_pin.sh alone (Session 5's D3), as image.yml and
+          # image_tag.sh read it: both the short and the full commit, or refused.
+          pin=$(bash aws/scripts/read_pin.sh aws/app/PIN)
+          read -r short full <<<"$pin"
           git clone -q --no-checkout "$RNV_COLOR_MCP_URL" src
-          git -C src checkout -q --detach "$short^{commit}"
+          git -C src checkout -q --detach "$full^{commit}"
           head=$(git -C src rev-parse HEAD)
           [ "$head" = "$full" ] || { echo "pin $short is $head, app/PIN says $full" >&2; exit 1; }
           echo "rnv-color-mcp at $head"
@@ -159,6 +162,7 @@ jobs:
             | awk -v k="$HASHICORP_KEY_FPR" '$2=="VALIDSIG" && $NF==k {ok=1} END{exit !ok}' \
             || { echo "SHA256SUMS signature not valid by $HASHICORP_KEY_FPR" >&2; exit 1; }
           grep " ${zip}\$" "$sums" | sha256sum -c -
+          echo "$TF_ZIP_SHA256  $zip" | sha256sum -c -
           unzip -q -o "$zip" terraform -d "$bin"
           echo "$bin" >> "$GITHUB_PATH"
           "$bin/terraform" version
@@ -234,7 +238,7 @@ jobs:
           redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g"; }
           # The stack accepts a tag for a pull request's plan alone: here, only a digest.
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $DIGEST" >&2; exit 1; }
-          terraform -chdir=stack init -backend-config="bucket=$TF_STATE_BUCKET"
+          terraform -chdir=stack init -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET"
           set +e
           terraform -chdir=stack apply -auto-approve -no-color -var "image=$DIGEST" > "$RUNNER_TEMP/apply.txt" 2>&1
           rc=$?

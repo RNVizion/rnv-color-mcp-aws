@@ -8,3 +8,7 @@ override.tf
 override.tf.json
 *.plan
 *.tfplan
+
+# Python bytecode: a compiled file of a script is not the script (Session 5's D4).
+__pycache__/
+*.pyc

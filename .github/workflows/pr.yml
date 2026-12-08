@@ -100,7 +100,7 @@ jobs:
           set -euo pipefail
           for d in $TF_DIRS; do
             echo "::group::$d"
-            terraform -chdir="$d" init -backend=false
+            terraform -chdir="$d" init -backend=false -lockfile=readonly
             terraform -chdir="$d" validate
             echo "::endgroup::"
           done
@@ -350,7 +350,7 @@ jobs:
           url_id=""
           for d in $TF_DIRS; do
             echo "::group::$d"
-            terraform -chdir="$d" init -backend-config="bucket=$TF_STATE_BUCKET"
+            terraform -chdir="$d" init -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET"
             vars=(); image_note=""
             if [ "$d" = stack ]; then
               # Codex #5: the deployed function URL, read from the state and masked

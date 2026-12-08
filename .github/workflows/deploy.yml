@@ -234,7 +234,7 @@ jobs:
           redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g"; }
           # The stack accepts a tag for a pull request's plan alone: here, only a digest.
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $DIGEST" >&2; exit 1; }
-          terraform -chdir=stack init -backend-config="bucket=$TF_STATE_BUCKET"
+          terraform -chdir=stack init -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET"
           set +e
           terraform -chdir=stack apply -auto-approve -no-color -var "image=$DIGEST" > "$RUNNER_TEMP/apply.txt" 2>&1
           rc=$?

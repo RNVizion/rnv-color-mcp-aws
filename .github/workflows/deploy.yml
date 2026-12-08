@@ -10,15 +10,20 @@
 # named to Terraform's AWS provider and to the AWS CLI by AWS_ROLE_ARN and
 # AWS_WEB_IDENTITY_TOKEN_FILE. No key is stored anywhere (decision 9).
 #
-# The deploy role trusts this repository's main alone (bootstrap/iam.tf), and
-# main takes only pull requests.
+# The deploy job names the GitHub Environment `deploy` (Amendment A, A1),
+# which allows deployments from main alone: GitHub refuses a job of any other
+# branch that names it before the job starts. The deploy role trusts that
+# environment alone (bootstrap/iam.tf, A2), and main takes only pull requests.
 #
 # Session 6, auth on. The function runs with the server's own auth (stack/,
 # D1), naming the function URL read from the state before the apply (D2). The
 # image is probed with auth on before anything reaches AWS, against a key pair
 # made in the job and thrown away (D5); the live URL is probed with tokens
-# minted here, from the repository secret RNV_AUTH_SIGNING_KEY (D3), which is
-# given to one step of this job alone and to no other workflow.
+# minted here, from RNV_AUTH_SIGNING_KEY (D3), a secret of the environment
+# `deploy` and never a repository secret (A1): a job that does not name that
+# environment is given nothing of it, and only main's may name it. Within this
+# job one step alone is given the key; the job's own environment holds only
+# whether it is set (A3).
 
 name: deploy
 
@@ -58,8 +63,11 @@ env:
 
 jobs:
   # The one job, and the only one here that may ask GitHub for an OIDC token.
+  # Naming the environment makes its OIDC subject `...:environment:deploy`, in
+  # place of `...:ref:refs/heads/main`: the subject the deploy role trusts (A2).
   deploy:
     runs-on: ubuntu-24.04
+    environment: deploy
     timeout-minutes: 45
     permissions:
       contents: read
@@ -78,6 +86,11 @@ jobs:
       # The server's default issuer (RNV_AUTH_ISSUER is not set, D1), which
       # every token minted here names.
       AUTH_ISSUER: https://rnvizion.dev
+      # A3: `true` or `false`, never the key. GitHub refuses a secret in a
+      # step's `if:`, so the first step reads this instead, and refuses to go
+      # on before anything is built, pushed or applied: nothing is turned to
+      # auth on that cannot then be probed.
+      HAS_SIGNING_KEY: ${{ secrets.RNV_AUTH_SIGNING_KEY != '' }}
     steps:
       - name: Keep the account's number and the bucket's name out of the log
         run: |
@@ -85,6 +98,8 @@ jobs:
           [ -n "$TF_STATE_BUCKET" ] || { echo "repository secret TF_STATE_BUCKET is not set" >&2; exit 1; }
           [ -n "$AWS_ROLE_ARN" ] || { echo "repository secret AWS_DEPLOY_ROLE_ARN is not set" >&2; exit 1; }
           [ -n "$TF_VAR_auth_public_key" ] || { echo "repository secret RNV_AUTH_PUBLIC_KEY is not set" >&2; exit 1; }
+          [ "$HAS_SIGNING_KEY" = true ] || {
+            echo "RNV_AUTH_SIGNING_KEY is not set as a secret of the environment deploy (Amendment A, A1): the live probe could not mint a token, so nothing is applied" >&2; exit 1; }
           account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
           [[ "$account" =~ ^[0-9]{12}$ ]] || { echo "AWS_DEPLOY_ROLE_ARN is not a role ARN" >&2; exit 1; }
           echo "::add-mask::$account"
@@ -352,17 +367,19 @@ jobs:
       # here passes every check before a merge and fails only after the apply
       # (the README's fourth sabotage run).
       #
-      # D3, D4: the one step given the signing key. It mints three tokens, each
-      # masked as soon as it exists and good for ten minutes, then drops the
-      # key from its environment. The probe's container is given the tokens
-      # alone, by name; the key reaches no container, file, log or summary. The
-      # tokens live in this step's shell and die with it.
+      # D3, D4: the one step given the signing key, a secret of the
+      # environment `deploy` (A1), checked set by the first step (A3). It
+      # mints three tokens, each masked as soon as it exists and good for ten
+      # minutes, then drops the key from its environment. The probe's
+      # container is given the tokens alone, by name; the key reaches no
+      # container, file, log or summary. The tokens live in this step's shell
+      # and die with it.
       - name: Probe the function URL, auth on, and compare its tools/list with the digest run locally
         env:
           RNV_AUTH_SIGNING_KEY: ${{ secrets.RNV_AUTH_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          [ -n "$RNV_AUTH_SIGNING_KEY" ] || { echo "repository secret RNV_AUTH_SIGNING_KEY is not set" >&2; exit 1; }
+          [ -n "$RNV_AUTH_SIGNING_KEY" ] || { echo "RNV_AUTH_SIGNING_KEY, a secret of the environment deploy, is not set" >&2; exit 1; }
           resource="${FUNCTION_URL%/}/mcp"
           mint() { bash aws/scripts/mint_token.sh "$AUTH_ISSUER" "$@" 3< <(printf '%s\n' "$RNV_AUTH_SIGNING_KEY"); }
           RNV_PROBE_TOKEN_READ_WRITE=$(mint "$resource" read write); echo "::add-mask::$RNV_PROBE_TOKEN_READ_WRITE"

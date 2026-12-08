@@ -246,7 +246,9 @@ jobs:
       # Session 6's D1: the public half of Chris's key, for the stack's plan.
       # The stack's input is sensitive, so no plan prints it. The signing key,
       # RNV_AUTH_SIGNING_KEY, is never given to this workflow (D3): a pull
-      # request's plan needs no token.
+      # request's plan needs no token. It is a secret of the environment
+      # `deploy` alone (Amendment A, A1), which allows main alone, so even a
+      # pull request that changed this file to name it would not be given it.
       TF_VAR_auth_public_key: ${{ secrets.RNV_AUTH_PUBLIC_KEY }}
     steps:
       - name: Plan only the owner's own pull request, from this repository

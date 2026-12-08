@@ -56,7 +56,7 @@ bash scripts/test_mint_token.sh
 - **the state bucket**, `rnv-color-mcp-aws-state-` and a suffix AWS adds: versioned, encrypted, public access blocked, TLS required;
 - **GitHub's OIDC provider**;
 - **the plan role**, trusted by this repository's pull requests alone, which reads and writes nothing;
-- **the deploy role**, trusted by this repository's `main` alone, which may do only what the stack does: the function `rnv-color-mcp-aws`, its URL and permissions, its log group, a push to the ECR repository, `iam:PassRole` on the function's role, and the stack's state with its lock. It cannot change IAM, nor anything bootstrap made;
+- **the deploy role**, trusted by this repository's GitHub Environment `deploy` alone (Session 6, Amendment A): `deploy.yml`'s job names that environment, which allows deployments from `main` alone, so the role's subject is `…:environment:deploy` and GitHub refuses a job of any other branch that names it before it starts. The role which may do only what the stack does: the function `rnv-color-mcp-aws`, its URL and permissions, its log group, a push to the ECR repository, `iam:PassRole` on the function's role, and the stack's state with its lock. It cannot change IAM, nor anything bootstrap made;
 - **the function's execution role**, `rnv-color-mcp-aws-fn`, which may write its own log group and nothing else;
 - **the ECR repository** `rnv-color-mcp-aws`: immutable tags, scan on push, the last 10 images kept, and a policy that lets Lambda pull the function's image.
 
@@ -124,10 +124,12 @@ Copied from `terraform output` in CloudShell straight into GitHub's repository s
 
 Two more, for the server's own auth (Session 6), are not from Terraform. They are a key pair Chris makes on his own PC with `openssl` (RSA 2048), never in a dashboard or by an agent. Each file is pasted whole into its secret, and both files are deleted afterwards. The signing key is kept in his password manager if he keeps it anywhere:
 
-| Secret | What it is | Given to |
-|---|---|---|
-| `RNV_AUTH_PUBLIC_KEY` | `public.pem`, from `openssl pkey -in signing.pem -pubout` | the stack's input `auth_public_key`, in `pr.yml`'s `plan` and in `deploy.yml` |
-| `RNV_AUTH_SIGNING_KEY` | `signing.pem`, from `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` | **one step of `deploy.yml` alone**, *Probe the function URL, auth on*, which mints the live probe's tokens with it. Never `pr.yml` or `image.yml` |
+| Secret | Where | What it is | Given to |
+|---|---|---|---|
+| `RNV_AUTH_PUBLIC_KEY` | a repository secret | `public.pem`, from `openssl pkey -in signing.pem -pubout` | the stack's input `auth_public_key`, in `pr.yml`'s `plan` and in `deploy.yml` |
+| `RNV_AUTH_SIGNING_KEY` | **a secret of the environment `deploy`**, never a repository secret | `signing.pem`, from `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` | **one step of `deploy.yml` alone**, *Probe the function URL, auth on*, which mints the live probe's tokens with it. Never `pr.yml` or `image.yml` |
+
+**The environment `deploy`** (Settings, Environments): deployments from the branch `main` alone (*Selected branches and tags*, the rule `main`), no reviewers, no wait timer. A repository secret is given to any workflow that names it, a pull request's changed workflow among them; an environment's secret is given only to a job that names the environment, and GitHub refuses that job unless it runs on `main`. So `main` alone is GitHub's rule, not the workflow's text. `deploy.yml`'s first step refuses to go on when the signing key is not set there, before anything is built or applied: it reads `HAS_SIGNING_KEY`, which is `true` or `false` and never the key. If `RNV_AUTH_SIGNING_KEY` was ever saved as a repository secret, delete it there: a repository secret is still given to a workflow that names it, wherever the environment's copy is.
 
 `stack/` refuses a public key that is not RSA 2048 in PEM, and its input is sensitive, so a signing key pasted into the wrong secret is refused without being printed.
 
@@ -185,7 +187,9 @@ Open the newest run of `deploy.yml` on `main`. Its summary is a table:
 | tools/list, URL (read write token) and image | `the same (N tools)` |
 | Second plan | `No changes. Your infrastructure matches the configuration.` |
 
-With auth on, the probe's eleven are D5's four cases above, then today's probe with the `read write` token: the metadata's 200 stands where auth off has its 404. Every one of the four fails against a server with auth off, so the probe cannot pass if auth is off.
+With auth on, the probe's eleven are D5's four cases above, then today's probe with the `read write` token: the metadata's 200 stands where auth off has its 404. Every one of the four fails against a server with auth off, so the probe cannot pass if auth is off. Where a server's answer quotes a token, the probe prints `<token>` in its place.
+
+The run's job names *deploy* as its environment; without it, the deploy role refuses the run.
 
 Under the table are the apply's and the second plan's output, with the account's number, the state bucket's name and the URL's id replaced by `<account>`, `<state-bucket>` and `<url-id>`. The digest and the tag carry none of them.
 
@@ -210,7 +214,7 @@ The build plan's decisions as built, and the session that built each. Where what
 | 6 | Palettes | In `/tmp`, with no Hugging Face token: every save answers `durable: false` | 1 |
 | 7 | Auth | The server's own auth is **on** (the build plan's Phase 5): a token signed by Chris's key, for the function URL. The function URL stays `NONE` at AWS's level, so the server refuses, not AWS. Tokens for the probe are minted in the deploy run and last ten minutes | 3, 6 |
 | 8 | Terraform state | One S3 bucket for `bootstrap/` and `stack/`, versioned, private, TLS only, locked with `use_lockfile`. Encrypted with S3's own keys (SSE-S3), not a KMS key: see *trivy's one exception* below | 2 |
-| 9 | CI's access to AWS | GitHub OIDC, no stored key. The plan role is trusted by this repository's pull requests (and plans only the owner's own, from a branch here); the deploy role by `main` alone, protected before the role existed | 2, 3 |
+| 9 | CI's access to AWS | GitHub OIDC, no stored key. The plan role is trusted by this repository's pull requests (and plans only the owner's own, from a branch here); the deploy role by `main` alone, protected before the role existed; since Session 6, by the environment `deploy`, which GitHub allows from `main` alone and which alone holds the signing key | 2, 3, 6 |
 | 10 | Third-party actions | None in any workflow, which is stricter than the plan's *pinned to a full commit SHA*. `trivy` runs in a job with no `id-token` and no AWS | 2, 4 |
 | 11 | Region | `us-east-2`, not the plan's first `us-east-1` | 2 |
 | 12 | The account | A new account on AWS's free plan | 0 |
@@ -277,9 +281,16 @@ aws s3api delete-objects --bucket "$B" --delete file://versions.json
 terraform destroy -input=false
 ```
 
-The plan must **destroy** everything *Bootstrap, once* lists, and nothing else. If ECR holds no image, skip its two lines. Afterwards, delete the five repository secrets. The budget, the root user's MFA and the account stay, because they were never Terraform's.
+The plan must **destroy** everything *Bootstrap, once* lists, and nothing else. If ECR holds no image, skip its two lines. Afterwards, delete the four repository secrets and the environment `deploy`, which takes its secret with it. The budget, the root user's MFA and the account stay, because they were never Terraform's.
 
 Do this at the first of AWS's emails before the free plan ends, unless the account is upgraded instead.
+
+### Accepted
+
+Codex CLI's reading of Session 6 (its findings 2 and 3) found two things that stand as they are:
+
+- **A token outlives a run that ends early**, for at most ten minutes from its minting: it is held to this function's audience, and is masked in the log. What a server's answer quotes of a token is replaced by `<token>` before `probe.py` prints it, cut short or whole.
+- **The function URL is read from the stack's state, checked only for this region's shape**, so another function URL of this region already in the state would pass. The state is written by the deploy role alone, and the deploy run reads the URL again after the apply and fails where it changed.
 
 ## What the pipeline cannot see
 

@@ -17,7 +17,9 @@ expectations shows up as a failing test (3.2.1a).
 """
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -27,6 +29,7 @@ import sys
 import threading
 import time
 import unittest
+import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -68,9 +71,28 @@ TOOLS = [
 # mint_token.sh's tests' and the image's auth-on run's to show.
 RESOURCE = "https://probe0000000000.lambda-url.us-east-2.on.aws/mcp"
 OTHER_RESOURCE = "https://other0000000000.lambda-url.us-east-2.on.aws/mcp"
-TOKEN_RW = "aGVhZGVy.cmVhZCB3cml0ZQ.c2lnLXJ3"
-TOKEN_READ = "aGVhZGVy.cmVhZA.c2lnLXJlYWQ"
-TOKEN_OTHER = "aGVhZGVy.b3RoZXI.c2lnLW90aGVy"
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def _stand_in_token(audience, scope):
+    """A token of a real one's shape and length (mint_token.sh's header and
+    claims, a 256-byte signature's 342 characters), signed by nothing: the
+    stand-in knows each by its text alone. A4's test needs the real length, so
+    that a server's answer quoting one is cut inside it."""
+    header = _b64url(b'{"alg":"RS256","typ":"JWT"}')
+    claims = _b64url(json.dumps({
+        "iss": "https://rnvizion.dev", "aud": audience, "sub": "rnv-color-mcp-aws-probe",
+        "scope": scope, "iat": 1796688000, "exp": 1796688600}, separators=(",", ":")).encode())
+    signature = _b64url(hashlib.sha256(f"{audience} {scope}".encode()).digest() * 8)
+    return f"{header}.{claims}.{signature}"
+
+
+TOKEN_RW = _stand_in_token(RESOURCE, "read write")
+TOKEN_READ = _stand_in_token(RESOURCE, "read")
+TOKEN_OTHER = _stand_in_token(OTHER_RESOURCE, "read write")
 STAND_IN_TOKENS = {
     TOKEN_RW: (RESOURCE, ["read", "write"]),
     TOKEN_READ: (RESOURCE, ["read"]),
@@ -139,8 +161,12 @@ class StandIn(BaseHTTPRequestHandler):
         challenge = 'Bearer error="invalid_token", error_description="Authentication required"'
         if "no_resource_metadata" not in self.faults:
             challenge += f', resource_metadata="{metadata}"'
-        self._send(401, b'{"error":"invalid_token","error_description":"Authentication required"}',
-                   headers={"WWW-Authenticate": challenge})
+        body = {"error": "invalid_token", "error_description": "Authentication required"}
+        if "echo_token" in self.faults:
+            # A server that quotes back the token it refused (Codex's 6-c,
+            # finding 2), far enough in that a 160-character cut falls inside it.
+            body["received"] = self.headers.get("Authorization", "")
+        self._send(401, json.dumps(body).encode(), headers={"WWW-Authenticate": challenge})
 
     def _host_ok(self):
         self.server.hosts.append(self.headers.get("Host", ""))
@@ -916,6 +942,88 @@ class TestAuth(unittest.TestCase):
         code, lines = run_auth_probe(f"http://127.0.0.1:{_free_port()}", wait=1.0)
         self.assertEqual(code, 1)
         self.assertEqual(lines[-1], "probe: 0 passed, 11 failed")
+
+
+class TestNoTokenShapePrinted(unittest.TestCase):
+    """Amendment A, A4 (Codex's 6-c, finding 2): a server that quotes back a
+    token it refused, in its 401, gets no part of that token printed."""
+
+    TOKENS = (TOKEN_RW, TOKEN_READ, TOKEN_OTHER)
+
+    def leaks(self, text):
+        """Each piece of a token found in text: the whole, its claims, the first
+        20 characters of its claims and of its signature (a token cut short is
+        still a leak). The header is the same in every token and says nothing."""
+        found = []
+        for token in self.TOKENS:
+            pieces = [token, token.split(".")[1]] + [seg[:20] for seg in token.split(".")[1:]]
+            found += [p for p in pieces if p in text]
+        return found
+
+    def echoed_401(self):
+        """The live run's case after a replaced URL: the server names another
+        audience, so every token is refused, and this server quotes each back."""
+        with Server({"echo_token"}, auth=OTHER_RESOURCE) as s:
+            code, lines = run_auth_probe(s.address)
+        return code, "\n".join(lines)
+
+    def test_the_stand_in_echoes_and_the_answer_is_cut_inside_the_token(self):
+        # The test's own premise: the server's answer holds the token, and
+        # probe.py's 160-character cut falls inside it, before its signature.
+        body = json.dumps({"error": "invalid_token", "error_description": "Authentication required",
+                           "received": "Bearer " + TOKEN_RW})
+        cut = body[:160]
+        self.assertIn(TOKEN_RW.split(".")[0], cut)
+        self.assertNotIn(TOKEN_RW.split(".")[2][:10], cut)
+
+    def test_a_401_that_echoes_a_token_is_printed_without_it(self):
+        code, out = self.echoed_401()
+        self.assertEqual(code, 1)
+        self.assertIn("initialize answered 401: ", out)
+        self.assertIn('"received": "Bearer <token>', out)
+        self.assertEqual(self.leaks(out), [], out)
+
+    def test_it_fails_on_a_copy_that_does_not_replace(self):
+        # The same run with the replacement taken out prints a token's piece,
+        # so the test above would catch a probe.py that did not replace.
+        with unittest.mock.patch.object(probe, "_redact", lambda text: text):
+            _, out = self.echoed_401()
+        self.assertNotEqual(self.leaks(out), [], out)
+
+    def test_compare_prints_no_echoed_token(self):
+        with Server() as a, Server({"echo_token"}, auth=RESOURCE) as b:
+            out = io.StringIO()
+            code = probe.compare(a.address, b.address, wait=5.0, timeout=5.0, out=out,
+                                 b_token=TOKEN_OTHER)
+        self.assertEqual(code, 2)
+        self.assertIn("tools/list: b could not be read: tools/list answered 401", out.getvalue())
+        self.assertEqual(self.leaks(out.getvalue()), [], out.getvalue())
+
+    def test_through_the_script(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RNV_PROBE_TOKEN_")}
+        env.update(RNV_PROBE_TOKEN_READ_WRITE=TOKEN_RW, RNV_PROBE_TOKEN_READ=TOKEN_READ,
+                   RNV_PROBE_TOKEN_OTHER_AUDIENCE=TOKEN_OTHER)
+        with Server({"echo_token"}, auth=OTHER_RESOURCE) as s:
+            p = subprocess.run([sys.executable, "-B", os.path.join(HERE, "probe.py"), s.address,
+                                "--wait", "10", "--auth", RESOURCE],
+                               capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("<token>", p.stdout)
+        self.assertEqual(self.leaks(p.stdout + p.stderr), [], p.stdout)
+
+    def test_what_is_replaced_and_what_is_not(self):
+        r = probe._redact
+        self.assertEqual(r("a " + TOKEN_RW + " b"), "a <token> b")
+        # Cut before its signature, or inside its claims: still replaced.
+        head, claims, _ = TOKEN_RW.split(".")
+        self.assertEqual(r(f"x {head}.{claims}"), "x <token>")
+        self.assertEqual(r(f"x {head}.{claims[:7]}..."), "x <token>...")
+        self.assertEqual(r(f'"Bearer {TOKEN_READ}"'), '"Bearer <token>"')
+        # What the probe prints of its own is left as it is.
+        for kept in (RESOURCE, "https://probe0000000000.lambda-url.us-east-2.on.aws",
+                     "serverInfo 3.4.11", "probe: 11 passed, 0 failed", "sha256:" + "0" * 64,
+                     "GET /.well-known/oauth-protected-resource/mcp answered 404"):
+            self.assertEqual(r(kept), kept)
 
 
 class TestAuthAsAScript(unittest.TestCase):

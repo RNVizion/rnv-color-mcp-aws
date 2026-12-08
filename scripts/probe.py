@@ -55,7 +55,10 @@ in its challenge, naming the metadata at RESOURCE's base; the metadata, 200,
 naming RESOURCE; a read token, tools/list without save_palette; a token for
 another audience, 401. Then today's probe with the read-write token, the
 metadata's 200 in place of its 404: eleven in all. Every case is one a server
-with auth off fails, so --auth cannot pass against one. No token is printed.
+with auth off fails, so --auth cannot pass against one. No token is printed:
+every line printed, a server's answer quoted in it among them, has anything
+shaped like a JWT replaced by `<token>` (Amendment A, A4), and a server's
+answer is replaced before it is cut short.
 
 --b-token-env NAME, with --compare-tools, sends the token in $NAME to B alone:
 the function URL with auth on, against the same digest run locally with it off.
@@ -207,8 +210,29 @@ class Client:
         return tools
 
 
+# Amendment A, A4: anything shaped like a JWT, replaced by `<token>` in every
+# line this script prints. Three base64url segments joined by dots, the first a
+# JSON object's (every JWT's header is one, so it begins `eyJ`, the base64url
+# of `{"`). Three segments alone would match a function URL's host
+# (`probe0000000000.lambda-url.us-east-2`) and a version (`3.4.11`) as well.
+# A token cut before its signature (header and claims alone) is replaced too.
+TOKEN_IN_TEXT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)?")
+
+
+def _redact(text: str) -> str:
+    """text with every JWT-shaped run in it replaced by `<token>`."""
+    return TOKEN_IN_TEXT.sub("<token>", text)
+
+
+def _emit(line: str, out) -> None:
+    """Print one line, with no token's shape in it (A4): every line printed goes through here."""
+    print(_redact(line), file=out, flush=True)
+
+
 def _snippet(data: bytes, n: int = 160) -> str:
-    text = data.decode("utf-8", "replace").strip().replace("\n", " ")
+    # Replaced before it is cut (Codex's 6-c, finding 2): a token cut at n
+    # characters could lose the segments that make it a token's shape.
+    text = _redact(data.decode("utf-8", "replace").strip().replace("\n", " "))
     return text if len(text) <= n else text[:n] + "..."
 
 
@@ -536,7 +560,7 @@ def run(address: str, wait: float = 60.0, timeout: float = 15.0, out=None,
     brand_gold = _hex_color(brand_gold)
 
     def say(line: str) -> None:
-        print(line, file=out, flush=True)
+        _emit(line, out)
 
     not_ready = frozenset(not_ready)
     anon = Client(address, timeout)
@@ -640,7 +664,7 @@ def compare(a_address: str, b_address: str, wait: float = 60.0, timeout: float =
     out = out or sys.stdout
 
     def say(line: str) -> None:
-        print(line, file=out, flush=True)
+        _emit(line, out)
 
     not_ready = frozenset(not_ready)
     listed = []
@@ -743,12 +767,12 @@ def changes(old_address: str, new_address: str, wait: float = 60.0, timeout: flo
             # The reason without the response: a ProbeError's message can quote
             # the server's answer, and this is published (Y3, finding 2).
             reason = e.public if isinstance(e, ProbeError) else type(e).__name__
-            print(f"**tools/list, {old_label} to {new_label}:** not compared: "
-                  f"{_md_inline(label)} could not be read ({_md_inline(reason)}).", file=out, flush=True)
+            _emit(f"**tools/list, {old_label} to {new_label}:** not compared: "
+                  f"{_md_inline(label)} could not be read ({_md_inline(reason)}).", out)
             return 2
         listed.append(tools)
     for line in tool_changes_markdown(listed[0], listed[1], old_label, new_label):
-        print(line, file=out, flush=True)
+        _emit(line, out)
     return 0
 
 

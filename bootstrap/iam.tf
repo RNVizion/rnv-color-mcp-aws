@@ -64,11 +64,16 @@ data "aws_iam_policy_document" "trust_deploy" {
       values   = ["sts.amazonaws.com"]
     }
 
-    # This repository's main, and nothing else.
+    # This repository's GitHub Environment `deploy`, and nothing else
+    # (Session 6, Amendment A, A2). deploy.yml's job names it, and a job that
+    # names an environment is given the subject "...:environment:<name>" in
+    # place of its ref. The environment allows deployments from main alone,
+    # so GitHub refuses a job of any other branch that names it; it also holds
+    # RNV_AUTH_SIGNING_KEY (A1).
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["${local.github_subject_repo}:ref:refs/heads/main"]
+      values   = ["${local.github_subject_repo}:environment:deploy"]
     }
   }
 }

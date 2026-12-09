@@ -4,6 +4,10 @@
 # docker as the runner has them, so there is no action tag to trust or SHA to pin
 # (decision 10). No path filter either: a check that does not run cannot be told
 # from one that passes.
+#
+# Session 6's D5: the image is probed twice, auth off and auth on. Auth on is
+# run against a key pair made in the job and thrown away: no real key reaches a
+# pull request, so a pin that breaks auth fails here, with no secret at all.
 
 name: image
 
@@ -64,6 +68,10 @@ jobs:
       - name: Test the probe (Python 3.13)
         run: docker run --rm -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" python /scripts/test_probe.py
 
+      # D4: the token script, against keys its test makes and removes.
+      - name: Test the token script
+        run: bash aws/scripts/test_mint_token.sh
+
       - name: Build the image
         run: docker build -t "$IMAGE" -f aws/app/Dockerfile src
 
@@ -72,6 +80,41 @@ jobs:
 
       - name: Probe it (Python 3.13)
         run: docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" "$PROBE_RUNNER" python /scripts/probe.py http://localhost:7860
+
+      # D5: the same image with the server's own auth on, as the function runs
+      # it, against a key pair made in this step and removed by it. The server
+      # is told the probe's host as its address, and the tokens name it.
+      - name: Probe it, auth on, against a key made here and thrown away (Python 3.13)
+        env:
+          AUTH_ISSUER: https://rnvizion.dev
+        run: |
+          set -euo pipefail
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"; docker rm -f rnvauth >/dev/null 2>&1 || true' EXIT
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$keys/signing.pem" 2>/dev/null
+          RNV_AUTH_PUBLIC_KEY=$(openssl pkey -in "$keys/signing.pem" -pubout)
+          export RNV_AUTH_PUBLIC_KEY
+          base=https://probe0000000000.lambda-url.us-east-2.on.aws
+          resource="$base/mcp"
+          docker run -d --name rnvauth --read-only --tmpfs /tmp --user 993:990 -p 7862:7860 \
+            -e RNV_AUTH=1 -e RNV_AUTH_PUBLIC_KEY -e RNV_AUTH_BASE_URL="$base" -e RNV_AUTH_AUDIENCE="$resource" \
+            "$IMAGE" >/dev/null
+          # Each token masked as soon as it exists, before it is used (D4).
+          mint() { bash aws/scripts/mint_token.sh "$AUTH_ISSUER" "$@" 3<"$keys/signing.pem"; }
+          RNV_PROBE_TOKEN_READ_WRITE=$(mint "$resource" read write); echo "::add-mask::$RNV_PROBE_TOKEN_READ_WRITE"
+          RNV_PROBE_TOKEN_READ=$(mint "$resource" read); echo "::add-mask::$RNV_PROBE_TOKEN_READ"
+          RNV_PROBE_TOKEN_OTHER_AUDIENCE=$(mint https://other0000000000.lambda-url.us-east-2.on.aws/mcp read write)
+          echo "::add-mask::$RNV_PROBE_TOKEN_OTHER_AUDIENCE"
+          rm -f "$keys/signing.pem"
+          export RNV_PROBE_TOKEN_READ_WRITE RNV_PROBE_TOKEN_READ RNV_PROBE_TOKEN_OTHER_AUDIENCE
+          set +e
+          docker run --rm --network host -v "$PWD/aws/scripts:/scripts:ro" \
+            -e RNV_PROBE_TOKEN_READ_WRITE -e RNV_PROBE_TOKEN_READ -e RNV_PROBE_TOKEN_OTHER_AUDIENCE \
+            "$PROBE_RUNNER" python /scripts/probe.py http://localhost:7862 --auth "$resource"
+          rc=$?
+          set -e
+          echo "::group::Server log, auth on"; docker logs rnvauth 2>&1 || true; echo "::endgroup::"
+          exit "$rc"
 
       # Session 4's D2, decision 16(d): where a pull request moves app/PIN, the
       # previous pin's image (the base's pin, built with the base's Dockerfile,

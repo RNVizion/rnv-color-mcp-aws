@@ -60,6 +60,13 @@ every line printed, a server's answer quoted in it among them, has anything
 shaped like a JWT replaced by `<token>` (Amendment A, A4), and a server's
 answer is replaced before it is cut short.
 
+On a Lambda function URL (an address `*.lambda-url.<region>.on.aws`), AWS
+renames a 401's `WWW-Authenticate` to `x-amzn-Remapped-www-authenticate`
+(Amendment B), so there the no-token case reads the challenge from
+`WWW-Authenticate`, or where that is absent from the renamed header, and its
+line says which. Everywhere else, the image run locally among them, it reads
+`WWW-Authenticate` alone, so the server itself is still held to sending it.
+
 --b-token-env NAME, with --compare-tools, sends the token in $NAME to B alone:
 the function URL with auth on, against the same digest run locally with it off.
 """
@@ -79,6 +86,12 @@ import urllib.parse
 # A Lambda function URL's shape. Anything but localhost: a server that only
 # answers localhost (DNS-rebinding protection on) must fail here, not on Lambda.
 PROBE_HOST = "probe0000000000.lambda-url.us-east-2.on.aws"
+# A Lambda function URL's own name (Amendment B, B1): what the address probed
+# is, not the Host sent, decides it, so a local image, sent PROBE_HOST, is not one.
+FUNCTION_URL_HOST = re.compile(r"[a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws", re.IGNORECASE)
+CHALLENGE = "www-authenticate"
+# What a function URL renames a 401's WWW-Authenticate to (as API Gateway does).
+REMAPPED_CHALLENGE = "x-amzn-remapped-www-authenticate"
 MCP_PATH = "/mcp"
 READY_PATH = "/.well-known/glama.json"  # AWS_LWA_READINESS_CHECK_PATH
 OAUTH_PATH = "/.well-known/oauth-protected-resource/mcp"
@@ -104,6 +117,11 @@ class ProbeError(Exception):
     def __init__(self, message: str, public: str | None = None):
         super().__init__(message)
         self.public = message if public is None else public
+
+
+def is_function_url(hostname: str) -> bool:
+    """Whether an address's host is a Lambda function URL's (B1)."""
+    return FUNCTION_URL_HOST.fullmatch(hostname) is not None
 
 
 def _is_local(hostname: str) -> bool:
@@ -455,15 +473,23 @@ def probe_no_token(c: Client, auth: Auth) -> str:
     status, h, data = _post_initialize(c)
     if status != 401:
         raise ProbeError(f"POST {MCP_PATH} with no token answered {status}, expected 401: {_snippet(data)}")
-    challenge = h.get("www-authenticate", "")
+    # Header names are compared in lower case: Client.request lowers them.
+    name = "WWW-Authenticate"
+    challenge = h.get(CHALLENGE)
+    if challenge is None and is_function_url(c.hostname) and REMAPPED_CHALLENGE in h:
+        # B1: the function URL renames the server's challenge on the way out.
+        name = "x-amzn-Remapped-www-authenticate"
+        challenge = h[REMAPPED_CHALLENGE]
+    challenge = challenge or ""
     if not challenge.lower().startswith("bearer"):
-        raise ProbeError(f"the 401's WWW-Authenticate is {challenge!r}, not a Bearer challenge")
+        raise ProbeError(f"the 401's {name} is {challenge!r}, not a Bearer challenge")
     m = RESOURCE_METADATA.search(challenge)
     if m is None:
-        raise ProbeError(f"the 401's WWW-Authenticate names no resource_metadata: {challenge!r}")
+        raise ProbeError(f"the 401's {name} names no resource_metadata: {challenge!r}")
     if m.group(1) != auth.metadata_url:
         raise ProbeError(f"the 401's resource_metadata is {m.group(1)!r}, expected {auth.metadata_url!r}")
-    return f"401, its challenge's resource_metadata is {OAUTH_PATH} at the resource's base"
+    return (f"401, its challenge ({name}) names the resource_metadata "
+            f"{OAUTH_PATH} at the resource's base")
 
 
 def probe_oauth_metadata(c: Client, auth: Auth) -> str:

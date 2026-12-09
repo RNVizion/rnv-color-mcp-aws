@@ -180,7 +180,7 @@ Open the newest run of `deploy.yml` on `main`. Its summary is a table:
 | Function URL | *not written here*, and where to read it |
 | Probe, function URL, auth on | `probe: 11 passed, 0 failed` |
 | First answer, function URL | `first answer after N.NNs`: the cold start, the first request after a deploy |
-| Auth, no token | `PASS: 401`, its challenge's `resource_metadata` naming the metadata at this URL |
+| Auth, no token | `PASS: 401, its challenge (x-amzn-Remapped-www-authenticate) names the resource_metadata ...`: the metadata at this URL, under the header's renamed name (below) |
 | Auth, GET /.well-known/oauth-protected-resource/mcp | `PASS: 200`, naming the resource the tokens are minted for |
 | Auth, a read token | `PASS: N tools, convert_color among them, save_palette not` |
 | Auth, a token for another audience | `PASS: 401` |
@@ -188,6 +188,8 @@ Open the newest run of `deploy.yml` on `main`. Its summary is a table:
 | Second plan | `No changes. Your infrastructure matches the configuration.` |
 
 With auth on, the probe's eleven are D5's four cases above, then today's probe with the `read write` token: the metadata's 200 stands where auth off has its 404. Every one of the four fails against a server with auth off, so the probe cannot pass if auth is off. Where a server's answer quotes a token, the probe prints `<token>` in its place.
+
+**The live *no token* line reads a renamed header.** A Lambda function URL, as API Gateway does, renames a 401's `WWW-Authenticate` to `x-amzn-Remapped-www-authenticate` on its way out, so the server's challenge reaches a caller under that name. On a function URL's address (`*.lambda-url.<region>.on.aws`) alone, the probe reads the challenge from `WWW-Authenticate`, or where that is absent from the renamed header, and its line names the header it read; the challenge is held to the same checks under either name (Bearer, `resource_metadata` naming the metadata at the resource's base). The image probed before AWS is read from `WWW-Authenticate` alone, so the server itself is still held to sending it (Amendment B).
 
 The run's job names *deploy* as its environment; without it, the deploy role refuses the run.
 
@@ -291,6 +293,10 @@ Codex CLI's reading of Session 6 (its findings 2 and 3) found two things that st
 
 - **A token outlives a run that ends early**, for at most ten minutes from its minting: it is held to this function's audience, and is masked in the log. What a server's answer quotes of a token is replaced by `<token>` before `probe.py` prints it, cut short or whole.
 - **The function URL is read from the stack's state, checked only for this region's shape**, so another function URL of this region already in the state would pass. The state is written by the deploy role alone, and the deploy run reads the URL again after the apply and fails where it changed.
+
+And one from the live deploy run (Amendment B):
+
+- **On the function URL, a 401's challenge is renamed** to `x-amzn-Remapped-www-authenticate`, so a client that finds the server's auth only by a 401's `WWW-Authenticate` does not see it there. The metadata at `/.well-known/oauth-protected-resource/mcp` answers with no token and names it, and a client that asks it finds the auth.
 
 ## What the pipeline cannot see
 

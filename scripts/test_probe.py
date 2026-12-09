@@ -166,7 +166,13 @@ class StandIn(BaseHTTPRequestHandler):
             # A server that quotes back the token it refused (Codex's 6-c,
             # finding 2), far enough in that a 160-character cut falls inside it.
             body["received"] = self.headers.get("Authorization", "")
-        self._send(401, json.dumps(body).encode(), headers={"WWW-Authenticate": challenge})
+        # Amendment B: a function URL renames the challenge's header on the way
+        # out (`remapped_challenge`); a server can also send none (`no_challenge`).
+        headers = ({} if "no_challenge" in self.faults
+                   else {"x-amzn-Remapped-www-authenticate": challenge}
+                   if "remapped_challenge" in self.faults
+                   else {"WWW-Authenticate": challenge})
+        self._send(401, json.dumps(body).encode(), headers=headers)
 
     def _host_ok(self):
         self.server.hosts.append(self.headers.get("Host", ""))
@@ -942,6 +948,92 @@ class TestAuth(unittest.TestCase):
         code, lines = run_auth_probe(f"http://127.0.0.1:{_free_port()}", wait=1.0)
         self.assertEqual(code, 1)
         self.assertEqual(lines[-1], "probe: 0 passed, 11 failed")
+
+
+FUNCTION_URL_NAME = "fn0000000000.lambda-url.us-east-2.on.aws"
+
+
+@contextlib.contextmanager
+def function_url_to(server):
+    """The stand-in reached by a function URL's name: that name resolves to
+    127.0.0.1 while it lasts, so the probe's address is a function URL's and
+    its Host that name, as on Lambda."""
+    real = socket.getaddrinfo
+
+    def resolve(host, *a, **kw):
+        return real("127.0.0.1" if host == FUNCTION_URL_NAME else host, *a, **kw)
+
+    with unittest.mock.patch("socket.getaddrinfo", resolve):
+        yield f"http://{FUNCTION_URL_NAME}:{server.httpd.server_address[1]}"
+
+
+class TestRenamedChallenge(unittest.TestCase):
+    """Amendment B: on a function URL the challenge may come as
+    x-amzn-Remapped-www-authenticate; anywhere else WWW-Authenticate alone holds."""
+
+    def probe_at(self, faults, function_url):
+        with Server(faults, auth=RESOURCE) as s:
+            if function_url:
+                with function_url_to(s) as address:
+                    code, lines = run_auth_probe(address)
+                self.assertTrue(all(h.startswith(FUNCTION_URL_NAME) for h in s.hosts), s.hosts)
+            else:
+                code, lines = run_auth_probe(s.address)
+        return code, lines, results(lines)
+
+    def test_what_is_a_function_url(self):
+        for name in (FUNCTION_URL_NAME, "abcdefghij.lambda-url.us-east-2.on.aws",
+                     "ABCDEFGHIJ.LAMBDA-URL.EU-WEST-1.ON.AWS"):
+            self.assertTrue(probe.is_function_url(name), name)
+        for name in ("127.0.0.1", "localhost", "::1", "example.com",
+                     "x.lambda-url.us-east-2.on.aws.example.com", "lambda-url.us-east-2.on.aws"):
+            self.assertFalse(probe.is_function_url(name), name)
+
+    def test_the_renamed_header_passes_on_a_function_url_and_says_so(self):
+        code, lines, r = self.probe_at({"remapped_challenge"}, function_url=True)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(lines[-1], "probe: 11 passed, 0 failed")
+        self.assertEqual(r["no token"], (
+            "PASS", "401, its challenge (x-amzn-Remapped-www-authenticate) names the "
+                    "resource_metadata /.well-known/oauth-protected-resource/mcp at the resource's base"))
+
+    def test_the_server_s_own_header_on_a_function_url_says_so(self):
+        code, lines, r = self.probe_at(set(), function_url=True)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(r["no token"], (
+            "PASS", "401, its challenge (WWW-Authenticate) names the "
+                    "resource_metadata /.well-known/oauth-protected-resource/mcp at the resource's base"))
+
+    def test_the_renamed_header_fails_locally(self):
+        # The image run locally is sent a function URL's Host (PROBE_HOST), and
+        # still is held to WWW-Authenticate: the address, not the Host, decides.
+        code, lines, r = self.probe_at({"remapped_challenge"}, function_url=False)
+        self.assertEqual(code, 1)
+        self.assertEqual(r["no token"],
+                         ("FAIL", "the 401's WWW-Authenticate is '', not a Bearer challenge"))
+        self.assertEqual(lines[-1], "probe: 10 passed, 1 failed")
+
+    def test_no_challenge_fails_on_both(self):
+        for function_url in (True, False):
+            code, lines, r = self.probe_at({"no_challenge"}, function_url)
+            self.assertEqual(code, 1, function_url)
+            self.assertEqual(r["no token"],
+                             ("FAIL", "the 401's WWW-Authenticate is '', not a Bearer challenge"),
+                             function_url)
+            self.assertEqual(lines[-1], "probe: 10 passed, 1 failed", function_url)
+
+    def test_a_renamed_challenge_is_still_checked(self):
+        # The renamed header is held to everything WWW-Authenticate is.
+        code, lines, r = self.probe_at({"remapped_challenge", "no_resource_metadata"},
+                                       function_url=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(r["no token"][0], "FAIL")
+        self.assertIn("the 401's x-amzn-Remapped-www-authenticate names no resource_metadata",
+                      r["no token"][1])
+        code, lines, r = self.probe_at({"remapped_challenge", "challenge_other_metadata"},
+                                       function_url=True)
+        self.assertEqual(code, 1)
+        self.assertIn("the 401's resource_metadata is 'https://elsewhere.invalid/", r["no token"][1])
 
 
 class TestNoTokenShapePrinted(unittest.TestCase):

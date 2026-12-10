@@ -20,11 +20,17 @@ locals {
   github_repository_id = "1475100954"
 
   github_subject_repo = "repo:RNVizion@${local.github_owner_id}/rnv-color-mcp-aws@${local.github_repository_id}"
+
+  # Session 7's D3: the one workflow on main the plan role trusts, as GitHub
+  # names it in the token's job_workflow_ref claim ("<owner>/<repo>/<path>@<ref>").
+  drift_workflow_ref = "${local.github_repository}/.github/workflows/drift.yml@refs/heads/main"
 }
 
-# Trust: GitHub's token, for the audience sts.amazonaws.com, for one subject.
+# Trust: GitHub's token, for the audience sts.amazonaws.com, for two subjects:
+# this repository's pull requests, and drift.yml alone on main (Session 7, D3).
 data "aws_iam_policy_document" "trust_plan" {
   statement {
+    sid     = "PullRequests"
     effect  = "Allow"
     actions = ["sts:AssumeRoleWithWebIdentity"]
 
@@ -44,6 +50,48 @@ data "aws_iam_policy_document" "trust_plan" {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
       values   = ["${local.github_subject_repo}:pull_request"]
+    }
+  }
+
+  # Session 7's D3: the weekly warnings, drift.yml, on main, and no other
+  # workflow there. A job on main that names no environment is given the
+  # subject "...:ref:refs/heads/main" whatever its workflow, so the subject
+  # alone would admit every workflow on main; job_workflow_ref names the file
+  # the job is defined in, so the two together admit drift.yml's jobs alone.
+  # IAM takes job_workflow_ref as a trust-policy condition key for GitHub's
+  # tokens (the IAM User Guide, "Available keys for AWS OIDC federation",
+  # GitHub's tab, read 10 December 2026). The subject, in its immutable form,
+  # binds the repository by id; the workflow's path binds the file. drift.yml
+  # takes no workflow_call, so no other workflow can run its jobs as its own.
+  # deploy.yml's job names the environment deploy, so its subject is not this
+  # one. The repository's OIDC subject is never customized: that would change
+  # deploy's and pr's subjects too.
+  statement {
+    sid     = "DriftOnMain"
+    effect  = "Allow"
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.github.arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["${local.github_subject_repo}:ref:refs/heads/main"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:job_workflow_ref"
+      values   = [local.drift_workflow_ref]
     }
   }
 }
@@ -98,8 +146,9 @@ data "aws_iam_policy_document" "trust_function" {
 
 # ---------------------------------------------------------------------------
 # The plan role: reads, and writes nothing (D4). It reads what a plan of
-# bootstrap and of Session 3's stack refreshes, by name, and the state's objects.
-# It holds no lock, so the plan job runs with -lock=false.
+# bootstrap and of Session 3's stack refreshes, by name, and the state's objects,
+# and (Session 7) the scan findings of ECR's images. It holds no lock, so the
+# plan job and drift.yml run with -lock=false.
 
 data "aws_iam_policy_document" "plan" {
   # s3:ListBucket is left without an s3:prefix condition. The S3 backend's
@@ -171,6 +220,14 @@ data "aws_iam_policy_document" "plan" {
     resources = [aws_ecr_repository.app.arn]
   }
 
+  # Session 7's D3: ECR's scan findings, read by drift.yml's findings job for
+  # the digest the function runs. Reads; the scan itself is ECR's, on push.
+  statement {
+    sid       = "ScanFindingsRead"
+    actions   = ["ecr:DescribeImageScanFindings"]
+    resources = [aws_ecr_repository.app.arn]
+  }
+
   # Session 3's stack, refreshed: the function, its URL and permissions, its log group.
   statement {
     sid = "FunctionRead"
@@ -209,7 +266,7 @@ data "aws_iam_policy_document" "plan" {
 
 resource "aws_iam_role" "plan" {
   name               = local.plan_role_name
-  description        = "Read-only terraform plan for pull requests of ${local.github_repository}"
+  description        = "Read-only terraform plan for pull requests, and drift.yml on main, of ${local.github_repository}"
   assume_role_policy = data.aws_iam_policy_document.trust_plan.json
 }
 

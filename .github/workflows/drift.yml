@@ -1,0 +1,678 @@
+# The weekly warnings (Session 7, the build plan's Phase 6): drift, the pin
+# behind, the base behind, scan findings on the deployed digest, and the fuse.
+# **It warns and gates nothing** (gate a defect, warn about a queue). Each
+# warning is an issue, one per kind, titled by it (D2): opened when a run finds
+# it, its body replaced by each run's finding, closed when a run finds it gone.
+#
+# The run is green when it read everything, whatever it found; red when it
+# could not read, its summary saying what. A kind a run could not read is left
+# as it was, never closed: unknown is not "nothing to report".
+#
+# Four jobs (D1, D2):
+#   drift     the plan role, by OIDC: terraform plan -detailed-exitcode of
+#             bootstrap and stack, exit 2 the warning.
+#   findings  the plan role: ECR's scan findings for the digest the function runs.
+#   currency  no AWS and no id-token: app/PIN against rnv-color-mcp's main, the
+#             base's digest against its tag's index today, and the fuse.
+#   issues    no AWS and no id-token: the only job that may write issues.
+#
+# Off main, drift and findings are skipped (the plan role trusts drift.yml on
+# main alone, bootstrap/iam.tf, D3), issues is skipped, and currency's summary
+# says so: a run there is a dry run of currency.
+#
+# No job names the environment deploy, and none is given RNV_AUTH_SIGNING_KEY:
+# both stay deploy.yml's alone. No third-party action, as in pr.yml and
+# deploy.yml. This workflow takes no workflow_call: the plan role's trust
+# names it as the job's own workflow, and no other workflow may run its jobs.
+
+name: drift
+
+on:
+  schedule:
+    # Mondays, 14:17 UTC (D1).
+    - cron: "17 14 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run per ref at a time, so two runs never write the same issue at once.
+# Not deploy.yml's group: GitHub keeps one pending run per group, and a pending
+# deploy must never be replaced by this run.
+concurrency:
+  group: drift-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: 1.17.2
+  # D9 (Session 5's Amendment A, A2): the zip's SHA-256, pinned here as well as
+  # checked against the signed sums, as in pr.yml and deploy.yml. Nothing newer
+  # until HashiCorp says its release key is safe (A3).
+  TF_ZIP_SHA256: e6f16b2f0b137ee5729caa8c4e79a3bae4ee261acd198a1fcfa8584a6296605b
+  # HashiCorp's release key, primary key fingerprint.
+  HASHICORP_KEY_FPR: C874011F0AB405110D02105534365D9472D7468F
+  AWS_REGION: us-east-2
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  # The configurations planned, one per line.
+  TF_DIRS: >-
+    bootstrap
+    stack
+  REPOSITORY_NAME: rnv-color-mcp-aws
+  FUNCTION_NAME: rnv-color-mcp-aws
+  RNV_COLOR_MCP_URL: https://github.com/RNVizion/rnv-color-mcp.git
+  # The fuse (the build plan's Phase 6, as brand-currency.yml): GitHub disables
+  # a public repository's schedules after 60 days without activity; warn at 45,
+  # measured from this repository's last commit on its default branch.
+  FUSE_WARN_DAYS: "45"
+  FUSE_GITHUB_DAYS: "60"
+
+jobs:
+  # D1: the plan role, by OIDC, on main alone.
+  drift:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+      AWS_ROLE_ARN: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+      AWS_ROLE_SESSION_NAME: drift-${{ github.run_id }}
+      # Session 6's D1: the public half of Chris's key, for the stack's plan, as
+      # deploy.yml gives it. The stack's input is sensitive, so no plan prints it.
+      TF_VAR_auth_public_key: ${{ secrets.RNV_AUTH_PUBLIC_KEY }}
+    # Per configuration: "found" (exit 2), "clear" (exit 0), or empty where its
+    # plan could not be read. The body is the issue's, with no account number,
+    # bucket name or function URL in it.
+    outputs:
+      bootstrap: ${{ steps.plan.outputs.bootstrap }}
+      bootstrap_body: ${{ steps.plan.outputs.bootstrap_body }}
+      stack: ${{ steps.plan.outputs.stack }}
+      stack_body: ${{ steps.plan.outputs.stack_body }}
+    steps:
+      - name: Keep the account's number and the bucket's name out of the log
+        run: |
+          set -euo pipefail
+          [ -n "$TF_STATE_BUCKET" ] || { echo "repository secret TF_STATE_BUCKET is not set" >&2; exit 1; }
+          [ -n "$AWS_ROLE_ARN" ] || { echo "repository secret AWS_PLAN_ROLE_ARN is not set" >&2; exit 1; }
+          [ -n "$TF_VAR_auth_public_key" ] || { echo "repository secret RNV_AUTH_PUBLIC_KEY is not set" >&2; exit 1; }
+          account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
+          [[ "$account" =~ ^[0-9]{12}$ ]] || { echo "AWS_PLAN_ROLE_ARN is not a role ARN" >&2; exit 1; }
+          echo "::add-mask::$account"
+          echo "::add-mask::$TF_STATE_BUCKET"
+          echo "::add-mask::$AWS_ROLE_ARN"
+
+      - name: Clone this repository at the commit planned
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init -q aws
+          git -C aws -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C aws checkout -q --detach FETCH_HEAD
+          git -C aws log -1 --format='this repository at %H'
+
+      # D9: as pr.yml installs it.
+      - name: Install Terraform, checked against HashiCorp's signed sums
+        run: |
+          set -euo pipefail
+          zip="terraform_${TF_VERSION}_linux_amd64.zip"
+          sums="terraform_${TF_VERSION}_SHA256SUMS"
+          get="$RUNNER_TEMP/tf-get"; bin="$RUNNER_TEMP/tf-bin"
+          mkdir -p "$get" "$bin"; cd "$get"
+          for f in "$zip" "$sums" "$sums.sig"; do
+            curl -fsSLO "https://releases.hashicorp.com/terraform/${TF_VERSION}/$f"
+          done
+          curl -fsSL https://www.hashicorp.com/.well-known/pgp-key.txt -o hashicorp.asc
+          export GNUPGHOME="$get/gnupg"; mkdir -m 700 "$GNUPGHOME"
+          # The key file must hold one primary key, the one named above.
+          fprs=$(gpg --show-keys --with-colons hashicorp.asc | awk -F: '$1=="pub"{p=1;next} p&&$1=="fpr"{print $10;p=0}')
+          [ "$fprs" = "$HASHICORP_KEY_FPR" ] || { echo "unexpected key: $fprs" >&2; exit 1; }
+          gpg --batch --quiet --import hashicorp.asc
+          # VALIDSIG's last field is the primary key's fingerprint.
+          gpg --batch --status-fd 1 --verify "$sums.sig" "$sums" 2>/dev/null \
+            | awk -v k="$HASHICORP_KEY_FPR" '$2=="VALIDSIG" && $NF==k {ok=1} END{exit !ok}' \
+            || { echo "SHA256SUMS signature not valid by $HASHICORP_KEY_FPR" >&2; exit 1; }
+          grep " ${zip}\$" "$sums" | sha256sum -c -
+          echo "$TF_ZIP_SHA256  $zip" | sha256sum -c -
+          unzip -q -o "$zip" terraform -d "$bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/terraform" version
+
+      - name: GitHub's OIDC token, to a file
+        run: |
+          set -euo pipefail
+          token_file="$RUNNER_TEMP/aws-web-identity-token"
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" \
+            | jq -er .value > "$token_file"
+          chmod 600 "$token_file"
+          echo "AWS_WEB_IDENTITY_TOKEN_FILE=$token_file" >> "$GITHUB_ENV"
+
+      # The stack is planned as deploy.yml leaves it: the digest the state says
+      # is deployed, and the function URL from the state as auth_url (Session
+      # 6's D2), masked before anything could print it. Each configuration is
+      # planned even when the other could not be; the step fails at its end if
+      # either could not, after writing what it did read.
+      - name: plan -detailed-exitcode
+        id: plan
+        working-directory: aws
+        run: |
+          set -euo pipefail
+          url_id=""
+          # Every Lambda function URL by its hostname's shape, not by the id the
+          # state holds: a plan that replaces the URL (or names another) prints
+          # an id the state does not know yet (D5, Codex #1). Then the state's
+          # own id bare, the bucket's name, and any twelve digits standing
+          # alone, the account's number among them (in an ARN or ECR's host).
+          # Standing alone: a digest's hex may hold the same digits, untouched.
+          redact() {
+            URL_ID="$url_id" perl -pe '
+              s/[a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws/<url-id>.lambda-url.<region>.on.aws/gi;
+              s/(?<![0-9A-Za-z])\Q$ENV{URL_ID}\E(?![0-9A-Za-z])/<url-id>/g if length $ENV{URL_ID};
+              s/\Q$ENV{TF_STATE_BUCKET}\E/<state-bucket>/gi;
+              s/(?<![0-9A-Za-z])[0-9]{12}(?![0-9A-Za-z])/<account>/g;'
+          }
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          output() {  # name, file: a multi-line step output
+            local eof
+            eof="EOF_$(openssl rand -hex 16)"
+            { echo "$1<<$eof"; head -c 60000 "$2"; echo; echo "$eof"; } >> "$GITHUB_OUTPUT"
+          }
+          # The issue's body: what the plan names, never its values. Resource
+          # addresses and attribute names carry no account, bucket or URL.
+          body() {  # dir, redacted plan
+            echo "\`terraform plan -detailed-exitcode\` of \`$1\` exited **2**: the cloud no longer matches the code on \`main\` at \`${GITHUB_SHA:0:7}\`."
+            echo
+            outside=$(grep -E '^  # .+ (has changed|has been deleted)' "$2" | sed 's/^  # //' | head -50 || true)
+            if [ -n "$outside" ]; then
+              echo "**Changed outside Terraform:**"
+              echo; echo '```'; echo "$outside"; echo '```'; echo
+            fi
+            change=$(grep -E '^  # .+ (will|must) be ' "$2" | sed 's/^  # //' | head -50 || true)
+            if [ -n "$change" ]; then
+              echo "**What applying the code would do:**"
+              echo; echo '```'; echo "$change"; echo '```'; echo
+            fi
+            attrs=$(grep -E '^[[:space:]]+[~+-] [A-Za-z0-9_]+[[:space:]]+=' "$2" \
+              | sed -E 's/^[[:space:]]+[~+-] ([A-Za-z0-9_]+).*/`\1`/' | sort -u | paste -sd, - | sed 's/,/, /g' || true)
+            [ -z "$attrs" ] || { echo "**Attributes named:** $attrs"; echo; }
+            counts=$(grep -m1 -E '^(Plan: |Changes to Outputs:)' "$2" || true)
+            [ -z "$counts" ] || { echo "**$counts**"; echo; }
+            echo "The whole plan, with the account's number, the bucket's name and every function URL taken out, is in [the run's summary]($run_url)."
+            echo
+            if [ "$1" = stack ]; then
+              echo "To clear it: put the console change back as the code says, or apply the code, which deploy.yml does on a push to \`main\` (re-run its last run). The next run of drift.yml closes this issue."
+            else
+              echo "To clear it: put the console change back as the code says, or apply \`bootstrap\` in CloudShell as the README's *Bootstrap, once* says. The next run of drift.yml closes this issue."
+            fi
+          }
+          failed=""
+          for d in $TF_DIRS; do
+            echo "::group::$d"
+            vars=(); note=""
+            if ! terraform -chdir="$d" init -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET" > "$RUNNER_TEMP/init-$d.txt" 2>&1; then
+              redact < "$RUNNER_TEMP/init-$d.txt"
+              echo "::endgroup::"
+              failed="$failed $d"
+              echo "### \`$d\`: **not read**: \`terraform init\` failed (its log)" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            if [ "$d" = stack ]; then
+              outs=$(terraform -chdir=stack output -json) || outs=""
+              url=$(jq -r '.function_url.value // empty' <<<"$outs" 2>/dev/null || true)
+              digest=$(jq -r '.image_digest.value // empty' <<<"$outs" 2>/dev/null || true)
+              if [[ "$url" =~ ^https://([a-z0-9]+)\.lambda-url\.us-east-2\.on\.aws/$ ]]; then
+                url_id=${BASH_REMATCH[1]}
+                echo "::add-mask::$url_id"
+                echo "::add-mask::$url"
+              else
+                echo "::endgroup::"
+                echo "the stack's state holds no function URL to name as auth_url (Session 6's D2)" >&2
+                failed="$failed $d"
+                echo "### \`$d\`: **not read**: the stack's state holds no function URL" >> "$GITHUB_STEP_SUMMARY"
+                continue
+              fi
+              if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "::endgroup::"
+                echo "the stack's state holds no deployed digest" >&2
+                failed="$failed $d"
+                echo "### \`$d\`: **not read**: the stack's state holds no deployed digest" >> "$GITHUB_STEP_SUMMARY"
+                continue
+              fi
+              vars=(-var "image=$digest" -var "auth_url=${url%/}")
+              note="Planned against the digest the state says is deployed, \`$digest\`."
+            fi
+            set +e
+            terraform -chdir="$d" plan -detailed-exitcode -lock=false -no-color "${vars[@]}" > "$RUNNER_TEMP/plan-$d.txt" 2>&1
+            rc=$?
+            set -e
+            redact < "$RUNNER_TEMP/plan-$d.txt" > "$RUNNER_TEMP/plan-$d.redacted.txt"
+            # The log gets the redacted plan too: its masks know only the ids
+            # read before the plan, not a replacement URL's.
+            cat "$RUNNER_TEMP/plan-$d.redacted.txt"
+            echo "::endgroup::"
+            # -detailed-exitcode: 0 no changes, 2 changes, anything else an error.
+            case "$rc" in
+              0) verdict="no drift"; echo "$d=clear" >> "$GITHUB_OUTPUT" ;;
+              2) verdict="**drift**: an issue \`drift: $d\` is kept open"
+                 echo "$d=found" >> "$GITHUB_OUTPUT"
+                 body "$d" "$RUNNER_TEMP/plan-$d.redacted.txt" > "$RUNNER_TEMP/body-$d.md"
+                 output "${d}_body" "$RUNNER_TEMP/body-$d.md" ;;
+              *) verdict="**not read**: the plan failed ($rc)"; failed="$failed $d" ;;
+            esac
+            # The summary is not masked as the log is: the number, the name and
+            # every function URL are taken out by redact, above.
+            {
+              echo "### \`$d\`: $verdict"
+              [ -z "$note" ] || { echo; echo "$note"; }
+              echo
+              echo "<details><summary>terraform plan -detailed-exitcode: <code>$d</code>, exit $rc</summary>"
+              echo
+              echo '```'
+              cat "$RUNNER_TEMP/plan-$d.redacted.txt"
+              echo '```'
+              echo "</details>"
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+          [ -z "$failed" ] || { echo "could not plan:$failed" >&2; exit 1; }
+
+      - name: Remove the token
+        if: always()
+        run: rm -f "$RUNNER_TEMP/aws-web-identity-token"
+
+  # D1: ECR's scan findings for the digest the function runs, by severity. The
+  # plan role, on main alone. The scan is ECR's own, on push (bootstrap/ecr.tf):
+  # its findings are as of that scan, which the issue dates.
+  findings:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      AWS_ROLE_ARN: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+      AWS_ROLE_SESSION_NAME: findings-${{ github.run_id }}
+    outputs:
+      state: ${{ steps.read.outputs.state }}
+      body: ${{ steps.read.outputs.body }}
+    steps:
+      - name: Keep the account's number out of the log
+        run: |
+          set -euo pipefail
+          [ -n "$AWS_ROLE_ARN" ] || { echo "repository secret AWS_PLAN_ROLE_ARN is not set" >&2; exit 1; }
+          account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
+          [[ "$account" =~ ^[0-9]{12}$ ]] || { echo "AWS_PLAN_ROLE_ARN is not a role ARN" >&2; exit 1; }
+          echo "::add-mask::$account"
+          echo "::add-mask::$AWS_ROLE_ARN"
+
+      - name: GitHub's OIDC token, to a file
+        run: |
+          set -euo pipefail
+          token_file="$RUNNER_TEMP/aws-web-identity-token"
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" \
+            | jq -er .value > "$token_file"
+          chmod 600 "$token_file"
+          echo "AWS_WEB_IDENTITY_TOKEN_FILE=$token_file" >> "$GITHUB_ENV"
+
+      # The digest is the function's own, as Lambda resolved it: the image URI
+      # carries the account's number in the registry's host, so only what
+      # follows its "@" is kept. Nothing AWS answers is printed whole.
+      - name: Read the scan findings of the digest the function runs
+        id: read
+        run: |
+          set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          uri=$(aws lambda get-function --function-name "$FUNCTION_NAME" --query 'Code.ResolvedImageUri' --output text)
+          digest=${uri##*@}
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "the function's image is not named by a digest" >&2; exit 1; }
+          f="$RUNNER_TEMP/findings.json"
+          if ! aws ecr describe-image-scan-findings --repository-name "$REPOSITORY_NAME" \
+                --image-id "imageDigest=$digest" --output json > "$f" 2>"$RUNNER_TEMP/ecr.err"; then
+            cat "$RUNNER_TEMP/ecr.err" >&2
+            echo "### Scan findings: **not read**: ECR refused (its log)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          status=$(jq -r '.imageScanStatus.status // "none"' "$f")
+          case "$status" in
+            COMPLETE|ACTIVE) ;;
+            *)
+              echo "the scan of $digest is $status: $(jq -r '.imageScanStatus.description // ""' "$f")" >&2
+              echo "### Scan findings: **not read**: the scan of \`$digest\` is \`$status\`" >> "$GITHUB_STEP_SUMMARY"
+              exit 1 ;;
+          esac
+          when=$(jq -r '.imageScanFindings.imageScanCompletedAt // "unknown"' "$f")
+          # Structured fields alone (D5, Codex #2): a severity is a word in
+          # capitals and its count a number; anything else is not published.
+          order='["CRITICAL","HIGH","MEDIUM","LOW","INFORMATIONAL","UNDEFINED"]'
+          rows=$(jq -r --argjson o "$order" '
+            (.imageScanFindings.findingSeverityCounts // {}) as $c
+            | ($o + (($c | keys) - $o))[]
+            | select($c[.] != null and test("\\A[A-Z]{1,20}\\z") and ($c[.] | type) == "number")
+            | "| \(.) | \($c[.]) |"' "$f")
+          total=$(jq '[(.imageScanFindings.findingSeverityCounts // {})[] | numbers] | add // 0' "$f")
+          {
+            echo "### Scan findings: $([ "$total" -gt 0 ] && echo "**$total**" || echo "none")"
+            echo
+            echo "The digest the function runs, \`$digest\`, scanned by ECR at $when."
+            if [ -n "$rows" ]; then echo; echo "| Severity | Findings |"; echo "|---|---|"; echo "$rows"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$total" -eq 0 ]; then
+            echo "state=clear" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "state=found" >> "$GITHUB_OUTPUT"
+          # Critical and high by identifier alone, at most 50: a CVE's or a
+          # GitHub advisory's id, which nothing else can match. A package's name
+          # and version are the image's own metadata, free text that could carry
+          # anything, so no issue or summary repeats them (D5, Codex #2): they
+          # are on the image's page in ECR's console.
+          named=$(jq -r '
+            [.imageScanFindings.findings[]? | select(.severity == "CRITICAL" or .severity == "HIGH")]
+            | sort_by(if .severity == "CRITICAL" then 0 else 1 end, .name)
+            | .[:50][]
+            | (.name // "" | tostring) as $n
+            | "| \(.severity) | \(if ($n | test("\\A(CVE-[0-9]{4}-[0-9]{4,7}|GHSA(-[23456789cfghjmpqrvwx]{4}){3})\\z")) then $n else "*an id of another form, not repeated here*" end) |"' "$f")
+          {
+            echo "ECR's scan of the digest the function runs, \`$digest\`, at $when, found **$total**."
+            echo
+            echo "| Severity | Findings |"
+            echo "|---|---|"
+            echo "$rows"
+            echo
+            if [ -n "$named" ]; then
+              echo "**Critical and high** (at most 50; their packages and versions are on the image's page in ECR's console, not repeated here):"
+              echo
+              echo "| Severity | Finding |"
+              echo "|---|---|"
+              echo "$named"
+              echo
+            fi
+            echo "Findings are as of ECR's scan on push; the run reads them and starts no scan. They clear when the function runs an image with none: a bump of \`app/PIN\` or of the base, by a pull request (the README's *How to move the pin*). [This run]($run_url)."
+          } > "$RUNNER_TEMP/body.md"
+          eof="EOF_$(openssl rand -hex 16)"
+          { echo "body<<$eof"; head -c 60000 "$RUNNER_TEMP/body.md"; echo; echo "$eof"; } >> "$GITHUB_OUTPUT"
+
+      - name: Remove the token
+        if: always()
+        run: rm -f "$RUNNER_TEMP/aws-web-identity-token"
+
+  # D1: no AWS and no id-token. Runs on any ref; off main it writes its summary
+  # alone, and issues is skipped.
+  currency:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      pin: ${{ steps.pin.outputs.state }}
+      pin_body: ${{ steps.pin.outputs.body }}
+      base: ${{ steps.base.outputs.state }}
+      base_body: ${{ steps.base.outputs.body }}
+      fuse: ${{ steps.fuse.outputs.state }}
+      fuse_body: ${{ steps.fuse.outputs.body }}
+    steps:
+      - name: Off main, a dry run
+        if: github.ref != 'refs/heads/main'
+        run: |
+          {
+            echo "## A dry run of \`currency\`, on \`$GITHUB_REF_NAME\`"
+            echo
+            echo "Off \`main\`, \`drift\` and \`findings\` are skipped (the plan role trusts drift.yml on \`main\` alone) and no issue is written."
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clone this repository at the commit read, and its main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init -q aws
+          git -C aws -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA" \
+            "+refs/heads/main:refs/remotes/origin/main"
+          git -C aws checkout -q --detach "$GITHUB_SHA"
+          git -C aws log -1 --format='this repository at %H'
+
+      # The pin, read by scripts/read_pin.sh alone (Session 5's D3), at the
+      # commit this run is on: on a branch, that branch's app/PIN.
+      - name: The pin against rnv-color-mcp's main
+        id: pin
+        run: |
+          set -euo pipefail
+          pin=$(bash aws/scripts/read_pin.sh aws/app/PIN)
+          read -r short full <<<"$pin"
+          git clone -q --bare --filter=blob:none "$RNV_COLOR_MCP_URL" mcp.git
+          main=$(git -C mcp.git rev-parse --verify refs/heads/main)
+          git -C mcp.git cat-file -e "$full^{commit}" 2>/dev/null \
+            || { echo "the pin $short is not a commit of rnv-color-mcp" >&2
+                 echo "### Pin: **not read**: \`$short\` is not a commit of rnv-color-mcp" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          ahead=$(git -C mcp.git rev-list --count "$full..$main")
+          off=$(git -C mcp.git rev-list --count "$main..$full")
+          # Structured fields alone (D5, Codex #2): the commits by hash, the
+          # phases by number, and a link built from the two hashes. A commit's
+          # title is another repository's free text, so neither the issue nor
+          # the summary repeats it; the compare link shows them.
+          log=$(git -C mcp.git log --max-count=100 --format='%h' "$full..$main" | paste -sd' ' -)
+          phases=$(git -C mcp.git log --format='%s' "$full..$main" | grep -oE 'Phase [0-9]{1,3}(\.[0-9]{1,3})*' | sort -uV | paste -sd, - | sed 's/,/, /g' || true)
+          compare="${RNV_COLOR_MCP_URL%.git}/compare/$full...$main"
+          if [ "$ahead" -eq 0 ] && [ "$off" -eq 0 ]; then
+            line="the pin \`$short\` is rnv-color-mcp's \`main\`"
+            echo "state=clear" >> "$GITHUB_OUTPUT"
+          else
+            line="**pin behind by $ahead**: rnv-color-mcp's \`main\` is \`${main:0:7}\`, \`app/PIN\` is \`$short\`"
+            [ "$off" -eq 0 ] || line="$line, and $off of the pin's own commits are not on \`main\`"
+            echo "state=found" >> "$GITHUB_OUTPUT"
+            {
+              echo "$line."
+              echo
+              if [ "$ahead" -gt 0 ]; then
+                echo "**Commits on \`main\` since the pin** (at most 100, newest first), their titles on [the comparison]($compare):"
+                echo; echo '```'; echo "$log"; echo '```'; echo
+                echo "**Phases their titles name:** ${phases:-none}. The Build Runbook's phase list is the authority (decision 16c): the bump's pull request names the phases between the old pin and the new."
+                echo
+              fi
+              echo "To clear it: move the pin by a pull request, as the README's *How to move the pin* says. The next run closes this issue."
+            } > "$RUNNER_TEMP/body.md"
+            eof="EOF_$(openssl rand -hex 16)"
+            { echo "body<<$eof"; head -c 60000 "$RUNNER_TEMP/body.md"; echo; echo "$eof"; } >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "### Pin: $line"
+            if [ "$ahead" -gt 0 ]; then
+              echo; echo '```'; echo "$log"; echo '```'
+              echo; echo "Phases their titles name: ${phases:-none}. Their titles: [the comparison]($compare)."
+            fi
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The base's digest (Session 5's D1), against the index its tag names on
+      # Docker Hub today. A HEAD request, which Docker Hub does not count
+      # against its pull limit.
+      - name: The base's digest against its tag's index today
+        id: base
+        run: |
+          set -euo pipefail
+          from=$(grep -m1 -E '^FROM[[:space:]]' aws/app/Dockerfile | awk '{print $2}')
+          [[ "$from" =~ ^([a-z0-9._/-]+):([A-Za-z0-9._-]+)@(sha256:[0-9a-f]{64})$ ]] \
+            || { echo "app/Dockerfile's FROM is not <image>:<tag>@sha256:<digest>: $from" >&2
+                 echo "### Base: **not read**: \`app/Dockerfile\`'s \`FROM\` is not \`<image>:<tag>@sha256:<digest>\`" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          image=${BASH_REMATCH[1]} tag=${BASH_REMATCH[2]} pinned=${BASH_REMATCH[3]}
+          # Docker Hub alone: an official image is library/<name>.
+          [[ "$image" != *.*/* ]] || { echo "the base is not on Docker Hub: $image" >&2; exit 1; }
+          [[ "$image" == */* ]] || image="library/$image"
+          token=$(curl -fsS "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$image:pull" | jq -er .token)
+          echo "::add-mask::$token"
+          today=$(curl -fsS -I \
+            -H "Authorization: Bearer $token" \
+            -H "Accept: application/vnd.oci.image.index.v1+json" \
+            -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+            "https://registry-1.docker.io/v2/$image/manifests/$tag" \
+            | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')
+          [[ "$today" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || { echo "Docker Hub gave no index digest for ${image#library/}:$tag" >&2
+                 echo "### Base: **not read**: Docker Hub gave no digest for \`${image#library/}:$tag\`" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          name="${image#library/}:$tag"
+          if [ "$today" = "$pinned" ]; then
+            line="\`$name\` is still the index pinned, \`$pinned\`"
+            echo "state=clear" >> "$GITHUB_OUTPUT"
+          else
+            line="**base behind**: \`$name\` names \`$today\` today; \`app/Dockerfile\` pins \`$pinned\`"
+            echo "state=found" >> "$GITHUB_OUTPUT"
+            {
+              echo "$line (read at $(date -u +%Y-%m-%dT%H:%MZ))."
+              echo
+              echo "The tag has moved: a rebuilt base, often with fixes. The same index is the probe's runner, \`PROBE_RUNNER\` in \`image.yml\` and \`deploy.yml\`."
+              echo
+              echo "To clear it: read the tag's new index digest by hand (\`docker buildx imagetools inspect $name\`, or Docker Hub's page for the tag), not from this run, and move \`app/Dockerfile\`'s \`FROM\` and \`PROBE_RUNNER\` to it by a pull request. The next run closes this issue."
+            } > "$RUNNER_TEMP/body.md"
+            eof="EOF_$(openssl rand -hex 16)"
+            { echo "body<<$eof"; cat "$RUNNER_TEMP/body.md"; echo "$eof"; } >> "$GITHUB_OUTPUT"
+          fi
+          { echo "### Base: $line"; echo; } >> "$GITHUB_STEP_SUMMARY"
+
+      # The fuse: days since the last commit on main, the default branch, whose
+      # schedule this is.
+      - name: The fuse
+        id: fuse
+        run: |
+          set -euo pipefail
+          last=$(git -C aws log -1 --format=%ct origin/main)
+          sha=$(git -C aws log -1 --format=%h origin/main)
+          days=$(( ($(date +%s) - last) / 86400 ))
+          when=$(date -u -d "@$last" +%Y-%m-%d)
+          off=$(date -u -d "@$(( last + FUSE_GITHUB_DAYS * 86400 ))" +%Y-%m-%d)
+          if [ "$days" -lt "$FUSE_WARN_DAYS" ]; then
+            line="$days days since the last commit on \`main\` (\`$sha\`, $when): warned at $FUSE_WARN_DAYS"
+            echo "state=clear" >> "$GITHUB_OUTPUT"
+          else
+            line="**fuse**: $days days since the last commit on \`main\` (\`$sha\`, $when). GitHub disables this schedule at $FUSE_GITHUB_DAYS days without activity, about $off"
+            echo "state=found" >> "$GITHUB_OUTPUT"
+            {
+              echo "$line."
+              echo
+              echo "To clear it: land a commit on \`main\` by a pull request before then. If the schedule was disabled, enable it again on the workflow's page (Actions, drift, *Enable workflow*). The next run closes this issue."
+            } > "$RUNNER_TEMP/body.md"
+            eof="EOF_$(openssl rand -hex 16)"
+            { echo "body<<$eof"; cat "$RUNNER_TEMP/body.md"; echo "$eof"; } >> "$GITHUB_OUTPUT"
+          fi
+          { echo "### Fuse: $line"; echo; } >> "$GITHUB_STEP_SUMMARY"
+
+  # D2: the one job that writes issues, on main alone, after every reader. It
+  # holds issues: write and nothing of AWS. A kind whose reader did not read it
+  # (its state empty) is left as it is: never opened, updated or closed.
+  #
+  # It touches only issues github-actions[bot] opened: anyone may open an issue
+  # in a public repository, under any title, and such an issue is never
+  # rewritten or closed here.
+  issues:
+    needs: [drift, findings, currency]
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Open, update or close one issue per kind
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRIFT_BOOTSTRAP: ${{ needs.drift.outputs.bootstrap }}
+          DRIFT_BOOTSTRAP_BODY: ${{ needs.drift.outputs.bootstrap_body }}
+          DRIFT_STACK: ${{ needs.drift.outputs.stack }}
+          DRIFT_STACK_BODY: ${{ needs.drift.outputs.stack_body }}
+          FINDINGS: ${{ needs.findings.outputs.state }}
+          FINDINGS_BODY: ${{ needs.findings.outputs.body }}
+          PIN: ${{ needs.currency.outputs.pin }}
+          PIN_BODY: ${{ needs.currency.outputs.pin_body }}
+          BASE: ${{ needs.currency.outputs.base }}
+          BASE_BODY: ${{ needs.currency.outputs.base_body }}
+          FUSE: ${{ needs.currency.outputs.fuse }}
+          FUSE_BODY: ${{ needs.currency.outputs.fuse_body }}
+          # For the last check alone (D5, Codex #2): a name, not a credential.
+          # GitHub masks it in this job's log.
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          api="repos/$GITHUB_REPOSITORY/issues"
+          # The last check before anything is published (D5, Codex #2): a body
+          # naming a function URL, an ARN, twelve digits standing alone (the
+          # account's number among them) or the state bucket's name is withheld
+          # whole, and the issue says so; the finding's kind is still opened or
+          # kept.
+          leaks() {  # text: true when it names any of them
+            # This run's own link is taken out first: its id may reach twelve digits.
+            set -- "${1//"$run_url"/<run>}"
+            grep -qiE '[a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws|arn:aws[a-z-]*:|(^|[^0-9A-Za-z])[0-9]{12}([^0-9A-Za-z]|$)' <<<"$1" && return 0
+            [ -n "$TF_STATE_BUCKET" ] && grep -qiF -- "$TF_STATE_BUCKET" <<<"$1" && return 0
+            return 1
+          }
+          gh api "$api?state=open&per_page=100" --paginate \
+            | jq -s '[.[][] | select(.pull_request == null and .user.login == "github-actions[bot]")]' > "$RUNNER_TEMP/open.json"
+          rows=""
+          # warn TITLE STATE BODY
+          warn() {
+            local title=$1 state=$2 text=$3 number body withheld=""
+            number=$(jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty' "$RUNNER_TEMP/open.json")
+            case "$state" in
+              found)
+                if leaks "$text"; then
+                  withheld=", **its body withheld**"
+                  text="This run found \`$title\`, but its finding named a function URL, an ARN, an account's number or the state bucket's name, so its text is withheld here. Read the finding in [the run]($run_url); a redaction in drift.yml missed it, and wants fixing."
+                fi
+                body=$(printf '%s\n\n---\nWritten by drift.yml, [run %s](%s), %s. The run opens this issue, replaces this body each week and closes it when it finds this gone; an edit here is overwritten.\n' \
+                  "$text" "$GITHUB_RUN_ID" "$run_url" "$(date -u +%Y-%m-%dT%H:%MZ)")
+                if [ -n "$number" ]; then
+                  jq -n --arg b "$body" '{body: $b}' | gh api -X PATCH "$api/$number" --input - > /dev/null
+                  rows="$rows| \`$title\` | found: #$number kept open, its body replaced$withheld |"$'\n'
+                else
+                  number=$(jq -n --arg t "$title" --arg b "$body" '{title: $t, body: $b}' \
+                    | gh api -X POST "$api" --input - --jq .number)
+                  rows="$rows| \`$title\` | found: #$number opened$withheld |"$'\n'
+                fi ;;
+              clear)
+                if [ -n "$number" ]; then
+                  jq -n --arg b "Cleared: [run $GITHUB_RUN_ID]($run_url) found this gone." '{body: $b}' \
+                    | gh api -X POST "$api/$number/comments" --input - > /dev/null
+                  jq -n '{state: "closed", state_reason: "completed"}' | gh api -X PATCH "$api/$number" --input - > /dev/null
+                  rows="$rows| \`$title\` | gone: #$number closed |"$'\n'
+                else
+                  rows="$rows| \`$title\` | none |"$'\n'
+                fi ;;
+              *)
+                rows="$rows| \`$title\` | **not read**: left as it was${number:+ (#$number open)} |"$'\n' ;;
+            esac
+          }
+          warn "drift: bootstrap" "$DRIFT_BOOTSTRAP" "$DRIFT_BOOTSTRAP_BODY"
+          warn "drift: stack" "$DRIFT_STACK" "$DRIFT_STACK_BODY"
+          warn "pin behind" "$PIN" "$PIN_BODY"
+          warn "base behind" "$BASE" "$BASE_BODY"
+          warn "scan findings" "$FINDINGS" "$FINDINGS_BODY"
+          warn "fuse" "$FUSE" "$FUSE_BODY"
+          {
+            echo "## The warnings"
+            echo
+            echo "| Issue | This run |"
+            echo "|---|---|"
+            printf '%s' "$rows"
+          } >> "$GITHUB_STEP_SUMMARY"

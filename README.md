@@ -19,6 +19,7 @@ This repository holds no server code. It builds `rnv-color-mcp` at the commit in
 | `.github/workflows/pr.yml` | Runs on every pull request: `terraform fmt`, `init`, `validate` and `tflint` with no AWS access (`terraform`); `trivy config` in a job with no AWS and no token (`trivy`); then `terraform plan` of `bootstrap` and `stack` with the plan role over OIDC, no key stored anywhere (`plan`). `plan` runs only for a pull request from a branch of this repository that its owner opened and pushed; any other fails at its first step and says why |
 | `stack/` | The service: the Lambda function, its function URL, the URL's two permissions and its log group. See *The service* |
 | `.github/workflows/deploy.yml` | Runs on every push to `main`: builds and probes the image (auth off, then auth on with a thrown-away key), pushes it, applies `stack/` with the deploy role, probes the live URL with tokens it mints, and plans again |
+| `.github/workflows/drift.yml` | Runs every Monday at 14:17 UTC, and when dispatched: the warnings. It plans `bootstrap` and `stack` with the plan role and reads ECR's scan findings for the deployed digest, then reads `rnv-color-mcp`'s `main` against the pin, the base's tag against its pinned digest, and the days since the last commit. It keeps one issue open per thing found, and gates nothing. See *The warnings* |
 | `scripts/image_tag.sh` | Prints the image's tag: what it was built from |
 | `scripts/read_pin.sh` | The one reader of `app/PIN`: prints its short and full commit, or refuses the line and says why. `image.yml`, `deploy.yml` and `image_tag.sh` read the pin through it alone, so a line one of them refuses, all of them refuse |
 | `scripts/test_read_pin.sh` | The reader's tests, run by `image.yml` before it reads the pin |
@@ -55,7 +56,7 @@ bash scripts/test_mint_token.sh
 
 - **the state bucket**, `rnv-color-mcp-aws-state-` and a suffix AWS adds: versioned, encrypted, public access blocked, TLS required;
 - **GitHub's OIDC provider**;
-- **the plan role**, trusted by this repository's pull requests alone, which reads and writes nothing;
+- **the plan role**, which reads and writes nothing. It is trusted by this repository's pull requests, and (Session 7) by `drift.yml` alone on `main`: see *The warnings*;
 - **the deploy role**, trusted by this repository's GitHub Environment `deploy` alone (Session 6, Amendment A): `deploy.yml`'s job names that environment, which allows deployments from `main` alone, so the role's subject is `…:environment:deploy` and GitHub refuses a job of any other branch that names it before it starts. The role which may do only what the stack does: the function `rnv-color-mcp-aws`, its URL and permissions, its log group, a push to the ECR repository, `iam:PassRole` on the function's role, and the stack's state with its lock. It cannot change IAM, nor anything bootstrap made;
 - **the function's execution role**, `rnv-color-mcp-aws-fn`, which may write its own log group and nothing else;
 - **the ECR repository** `rnv-color-mcp-aws`: immutable tags, scan on push, the last 10 images kept, and a policy that lets Lambda pull the function's image.
@@ -203,6 +204,80 @@ aws lambda get-function-url-config --function-name rnv-color-mcp-aws --region us
 
 The deployment's own record holds it.
 
+## The warnings
+
+`drift.yml` runs every Monday at 14:17 UTC, and whenever it is dispatched. It looks for four things that only a person can drain, plus the fuse. **It warns and gates nothing.** Nothing waits on it, and it changes nothing in AWS.
+
+Each warning is an **issue**, one per kind, titled by it. A run opens the issue when it finds the thing, replaces its body with that run's finding each week, and comments and closes it when a run finds the thing gone. The issue list is the signal: an open issue with one of these titles is something to do.
+
+| Issue | What it means | How to clear it |
+|---|---|---|
+| `drift: stack` | `terraform plan -detailed-exitcode` of `stack/` exited 2: the function, its URL, its permissions or its log group no longer match the code. A change made by hand in the console shows up here. The body names the resources and the attributes that changed, never their values | Put the console change back, or apply the code: re-run `deploy.yml`'s last run on `main` |
+| `drift: bootstrap` | The same for `bootstrap/`: the roles, the OIDC provider, the bucket or the ECR repository no longer match the code. It also shows a merged change to `bootstrap/` that has not been applied in CloudShell yet | Put it back, or apply `bootstrap/` in CloudShell (*Apply a change to bootstrap*, below) |
+| `pin behind` | `rnv-color-mcp`'s `main` is ahead of `app/PIN`. The body lists the commits since the pin by hash, the phases their titles name by number, and a link to the comparison on GitHub, where the titles are. It does not quote the titles. The Build Runbook's phase list is the authority for the phases | Move the pin (*How to move the pin*) |
+| `base behind` | The tag `app/Dockerfile`'s `FROM` names (`python:3.13-slim`) now names another index on Docker Hub than the digest pinned: a rebuilt base | Read the new digest by hand from Docker Hub, and move `FROM` and `PROBE_RUNNER` (in `image.yml` and `deploy.yml`) to it by a pull request |
+| `scan findings` | ECR's scan of the digest the function runs found something. The body counts the findings by severity and names the critical and high ones by their CVE or GitHub advisory id. It does not name their packages or versions, which are on the image's page in ECR's console. They are as of ECR's scan on push: the run starts no scan | Deploy an image without them, by moving the pin or the base |
+| `fuse` | 45 days or more have passed since the last commit on `main`. GitHub disables a public repository's schedules after 60 days without activity, and this run would then stop without saying so | Land any commit on `main` by a pull request. If the schedule was already disabled, enable it again on the workflow's page |
+
+**Green and red.** A run is green when it read everything, whatever it found. It is red when it could not read something, and the failed job's log and summary say what. A kind the run could not read is left as it was: its issue is not opened, updated or closed. *Unknown* never looks like *nothing to report*.
+
+**Only the run's own issues.** The run touches only issues that `github-actions[bot]` opened. Anyone can open an issue in a public repository, under any title, and the run never rewrites or closes such an issue. No issue body carries the account's number, the state bucket's name or a function URL. Three things keep them out (Codex's D5 findings):
+
+- **The plan is redacted before it is printed anywhere.** Every function URL is replaced by its hostname's shape (`*.lambda-url.<region>.on.aws`), not only the one the state holds, so a plan that would replace the URL does not publish the new one. The state bucket's name, and any twelve digits standing alone (the account's number in an ARN or ECR's host) are replaced too. The job's log and the run's summary both get the redacted plan.
+- **Issue bodies carry structured fields, not free text from outside.** These are commit hashes, phase numbers, severity counts, CVE and advisory ids, digests and dates. Commit titles and package metadata are not quoted.
+- **`issues` checks every body before it writes it.** A body naming a function URL, an ARN, twelve digits standing alone or the state bucket's name is withheld. The issue is still opened or kept, says its text was withheld, and links the run. The job holds the repository secret `TF_STATE_BUCKET` for this check alone, and no AWS credential.
+
+### Its jobs
+
+| Job | AWS | What it does |
+|---|---|---|
+| `drift` | the plan role, by OIDC | Installs Terraform as `pr.yml` does (1.17.2, checked against HashiCorp's signed sums and the zip's pinned SHA-256; providers from the lock, `-lockfile=readonly`). Then it plans `bootstrap` and `stack` with `-detailed-exitcode -lock=false`. The stack is planned as `deploy.yml` leaves it: the digest the stack's state says is deployed, `auth_public_key` from the repository secret `RNV_AUTH_PUBLIC_KEY`, and `auth_url` read from the state and masked |
+| `findings` | the plan role, by OIDC | Reads the digest the function runs from Lambda, and ECR's scan findings for it |
+| `currency` | none, and no `id-token` | Reads `app/PIN` with `scripts/read_pin.sh` and counts `rnv-color-mcp`'s commits on `main` since it. Asks Docker Hub which index the base's tag names today. Counts the days since `main`'s last commit |
+| `issues` | none, and no `id-token` | The only job that may write issues (`issues: write`). It runs on `main` alone, after the other three, and withholds any body that names what must not be published |
+
+No job names the environment `deploy`, and none is given `RNV_AUTH_SIGNING_KEY`: both stay `deploy.yml`'s alone.
+
+### How to dispatch it
+
+Actions, **drift**, **Run workflow**, then pick the branch.
+
+- **On `main`:** all four jobs run, and the issues are written.
+- **On any other branch:** `drift`, `findings` and `issues` are skipped, and `currency` runs alone as a dry run. Its summary says so, and reports what it found (for example *pin behind by 1* on a branch whose `app/PIN` is one commit back), but **no issue is opened or closed**. The plan role trusts `drift.yml` on `main` alone, so a branch could not plan even if it tried.
+
+### Why the plan role trusts it
+
+Before Session 7, the plan role trusted this repository's pull requests alone. A weekly plan runs on `main`, so the role's trust gained a second statement (`bootstrap/iam.tf`, `DriftOnMain`). That statement requires **both** of these:
+
+- the subject `repo:RNVizion@<owner id>/rnv-color-mcp-aws@<repository id>:ref:refs/heads/main`, the immutable form this repository's tokens carry. Every job on `main` that names no environment gets this subject, whatever its workflow;
+- `token.actions.githubusercontent.com:job_workflow_ref` equal to `RNVizion/rnv-color-mcp-aws/.github/workflows/drift.yml@refs/heads/main`. This names the file the job is defined in, so no other workflow on `main` gains the plan role. IAM takes this key in a trust policy for GitHub's tokens (the IAM User Guide, *Available keys for AWS OIDC federation*, GitHub's tab, read 10 December 2026). So the fallback the plan held ready, a GitHub Environment `drift`, is **not used**, and no environment `drift` needs to be made.
+
+`deploy.yml`'s job names the environment `deploy`, so its subject is `…:environment:deploy` and this statement does not admit it. The repository's OIDC subject is never customized: that would change `deploy`'s and `pr`'s subjects too. `drift.yml` takes no `workflow_call`, so no other workflow can run its jobs as its own. The role also gained `ecr:DescribeImageScanFindings` on the one repository, for `findings`.
+
+### Apply a change to bootstrap
+
+The deploy role cannot change anything bootstrap made, so a merged change to `bootstrap/` is applied by hand, in CloudShell, with the admin session. `pr / plan` shows it beforehand as a change to `bootstrap`. Until it is applied, `drift.yml` on `main` shows it as `drift: bootstrap`. For Session 7's change, the plan role cannot be assumed by `drift.yml` until it is applied, so `drift` and `findings` stay red until then.
+
+With Terraform installed as in *Put Terraform in CloudShell*, region US East (Ohio):
+
+```
+export PATH=~/bin:$PATH TF_DATA_DIR=/tmp/tf-bootstrap
+B=<the state bucket, from the repository secret TF_STATE_BUCKET>
+git clone -q https://github.com/RNVizion/rnv-color-mcp-aws && cd rnv-color-mcp-aws/bootstrap
+git log -1 --format=%h
+terraform init -input=false -lockfile=readonly -backend-config="bucket=$B"
+terraform plan -input=false -out=change.plan
+```
+
+The commit `git log` prints must be `main`'s head. For Session 7, the plan must **change in place** the plan role (its trust and its description) and its policy, `plan-read-only`, and **add or destroy nothing**: `Plan: 0 to add, 2 to change, 0 to destroy.` Then:
+
+```
+terraform apply change.plan
+rm change.plan
+```
+
+Then dispatch `drift.yml` on `main`: `drift` and `findings` must now be green.
+
 ## Decisions
 
 The build plan's decisions as built, and the session that built each. Where what was built differs from what the plan first said, the row says so.
@@ -216,7 +291,7 @@ The build plan's decisions as built, and the session that built each. Where what
 | 6 | Palettes | In `/tmp`, with no Hugging Face token: every save answers `durable: false` | 1 |
 | 7 | Auth | The server's own auth is **on** (the build plan's Phase 5): a token signed by Chris's key, for the function URL. The function URL stays `NONE` at AWS's level, so the server refuses, not AWS. Tokens for the probe are minted in the deploy run and last ten minutes | 3, 6 |
 | 8 | Terraform state | One S3 bucket for `bootstrap/` and `stack/`, versioned, private, TLS only, locked with `use_lockfile`. Encrypted with S3's own keys (SSE-S3), not a KMS key: see *trivy's one exception* below | 2 |
-| 9 | CI's access to AWS | GitHub OIDC, no stored key. The plan role is trusted by this repository's pull requests (and plans only the owner's own, from a branch here); the deploy role by `main` alone, protected before the role existed; since Session 6, by the environment `deploy`, which GitHub allows from `main` alone and which alone holds the signing key | 2, 3, 6 |
+| 9 | CI's access to AWS | GitHub OIDC, no stored key. The plan role is trusted by this repository's pull requests (and plans only the owner's own, from a branch here); since Session 7, also by `drift.yml` alone on `main`, by its subject and its `job_workflow_ref` together. The deploy role is trusted by `main` alone, protected before the role existed; since Session 6, by the environment `deploy`, which GitHub allows from `main` alone and which alone holds the signing key | 2, 3, 6, 7 |
 | 10 | Third-party actions | None in any workflow, which is stricter than the plan's *pinned to a full commit SHA*. `trivy` runs in a job with no `id-token` and no AWS | 2, 4 |
 | 11 | Region | `us-east-2`, not the plan's first `us-east-1` | 2 |
 | 12 | The account | A new account on AWS's free plan | 0 |
@@ -240,7 +315,7 @@ Session 4 added these to the gates:
 
 ## How to move the pin
 
-The pin moves only by a pull request, and a merge deploys it. Move it after a Dependabot security pull request merges on `rnv-color-mcp`: until then, the image here still carries the old lock. ECR's scan on push warns of a known vulnerability in the deployed image, but it gates nothing.
+The pin moves only by a pull request, and a merge deploys it. Move it after a Dependabot security pull request merges on `rnv-color-mcp`: until then, the image here still carries the old lock. ECR's scan on push warns of a known vulnerability in the deployed image, but it gates nothing. The weekly `drift.yml` reports both: the issue `pin behind` lists the commits on `rnv-color-mcp`'s `main` since the pin, and `scan findings` lists what ECR found in the digest deployed (*The warnings*).
 
 1. On a branch of this repository, write the new commit in `app/PIN` as the line already there is written: its first 7 characters, a space, then all 40. Check it with `bash scripts/read_pin.sh`, which prints the two or says why it refuses the line. It is the only reader of the pin, so a line it accepts here is accepted by `image`, `pr / plan` and the deploy run alike, and a line it refuses fails `image` first.
 2. Open the pull request. **Its body names `rnv-color-mcp`'s phases between the old pin and the new one**, from the Build Runbook's phase list. The service's answers can change at a bump with no version number to show it.

@@ -22,7 +22,7 @@ What doesn't change: Terraform (`stack/`, `bootstrap/`), `deploy.yml`, the image
 - `drift.yml` masks every function URL by its hostname's shape and prints the plan's log masked (`9e89b11`). Its issue bodies hold structured fields only, and a body still naming a URL, an ARN, twelve lone digits or the bucket is withheld.
 - `image.yml` tests the probe and the token script, so a home for script tests exists.
 - `main` was at `a61f929` (#13's merge) at Session 7's close.
-- **Measured by Chris, 11 Dec, in `drift.yml` at `a61f929`:** the `drift` and `findings` jobs run only on `main` (`if: github.ref == 'refs/heads/main'`, lines 73 and 296). On a branch only `currency` runs, so D1's change to `drift.yml` can be exercised only after the merge (Y4).
+- **Measured by Chris, 11 Dec, in `drift.yml` at `a61f929`:** the `drift` and `findings` jobs run only on `main` (`if: github.ref == 'refs/heads/main'`, lines 73 and 296). On a branch only `currency` runs, so D1's change to `drift.yml` can be exercised only after the merge (Y7).
 
 **For the agent to read first, at `main`'s head, and quote in its first report before writing anything:**
 - `drift.yml`: the masking step or steps, the hostname pattern exactly as written, where it's applied (summary, log, issue bodies), and how the plan's log is printed masked.
@@ -45,21 +45,20 @@ None.
 | D3 | The masker is tested with no AWS, on made-up text: a URL of `us-east-2`'s function-URL shape with an id that isn't real, the same inside a Terraform plan line, one with a path, and a near-miss that must stay as written. Output must hold no id. It runs where the probe and token-script tests run | Yes | It proves the mask for a URL the state doesn't hold, without touching the live URL. Replacing the real URL to test this is out: it changes the live endpoint and is the leak being closed | |
 | D4 | README: the sentence becomes "The URL is written in no record: read it here, in CloudShell." Any README line saying which workflows mask the URL names `pr.yml` and `drift.yml` both, by shape | This wording | The record and Credentials & Deployment leave the URL out on purpose | |
 | D5 | Scope is the two queue items alone. Out: the app/PIN parsers fix (done at Session 5's D3, `scripts/read_pin.sh`) and D9 section E (the README's run 3 entry, "3. A pin that cannot run", already in the README) | Yes | Neither has anything left to do | |
-| D6 | Before the merge, an independent read by Codex CLI, read-only, of the pull request's diff in `.github` and `scripts` (the README is not its to read), as at Sessions 4 to 7 | Yes | Codex CLI's reading at #13 found the redaction gaps `9e89b11` closed. A second reader suits a change whose whole point is what's printed | |
+| D6 | Before the merge, an independent read by Codex CLI, in its own environment and read-only, of `session-8-mask`'s diff from `main` in `.github` and `scripts` (the README isn't its to read), as Session 7's 7-d was. Any finding is fixed in an environment for Claude Code, landed on `session-8-mask` and backed up again, before the merge | Yes | Codex CLI's reading at #13 found the redaction gaps `9e89b11` closed. A second reader suits a change whose whole point is what's printed | |
 
 ## 5. What the agent does
 
 1. Reads section 2's list at `main`'s head and reports what it read, quoted, with the commit. It stops if `drift.yml`'s masking isn't as the record says.
-2. Creates branch `session-8-mask` from `main`.
+2. Works in its clone of `main`. The branch `session-8-mask` is made by Chris in the dashboard (Y2), and this work lands there.
 3. D1: writes `scripts/mask_urls.sh` from `drift.yml`'s pattern unchanged, and points `drift.yml` at it.
 4. D2: routes `pr.yml`'s `plan` job's summary and log through the script and keeps the `auth_url` mask.
 5. D3: writes the test and wires it in beside the probe and token-script tests.
 6. D4: edits the README.
-7. Commits, one commit per decision where they separate cleanly, and opens the pull request against `main`, its body naming both queue item ids. It never writes a real function URL anywhere: not in a commit message, the body, the test or a comment.
-8. Hands the diff to Codex CLI (D6) and reports its findings to Chris with what it changed for each.
-9. Closes its report with what the well's conversation will need: the PR number, its head commit, Codex CLI's findings and what was done with each, and the masker's pattern as written. Once Chris has merged (Y3), run `drift.yml` on `main` (Y4) and read the deploy (Y5), the well's conversation drafts the deployment record rev 6 from these and puts both queue items to Chris to close as done.
+7. Commits in its clone, one commit per decision where they separate cleanly. No push and no pull request: no credential enters its environment, and its work leaves only as a proposal. It never writes a real function URL anywhere: not in a commit message, the test or a comment.
+8. Closes its report with what the well's conversation will need: its commits by hash and decision, and the masker's pattern as written. After the merge (Y6), `drift.yml` on `main` (Y7) and the deploy (Y8), the well's conversation drafts the deployment record rev 6 from these and puts both queue items to Chris to close as done.
 
-The agent never: changes `stack/`, `bootstrap/`, `deploy.yml` or any secret; runs anything against AWS; merges.
+The agent never: changes `stack/`, `bootstrap/`, `deploy.yml` or any secret; runs anything against AWS; pushes, opens a pull request or merges.
 
 ## Your part
 
@@ -68,48 +67,88 @@ The agent never: changes `stack/`, `bootstrap/`, `deploy.yml` or any secret; run
 **Needs:** nothing
 **Confirmed by:** your tick
 
-On **Plan**, **Plans**, find the row for this plan and press **Prepare…**. Tick **Claude Code** and **Codex CLI**, as the sheet below says. Where Prepare offers house documents, tick the well's `rnv-color-mcp-aws-deployment.md` for Claude Code, since section 2 checks the repository against it. Then give it this first message:
+On **Plan**, **Plans**, find the row for this plan and press **Prepare…**. Tick **Claude Code** alone. Where Prepare offers house documents, tick the well's `rnv-color-mcp-aws-deployment.md`, since section 2 checks the repository against it. Then give it this first message:
 
 ```
-Session 8 of rnv-color-mcp-aws, by this plan as approved. Start at section 2: read drift.yml's masking, pr.yml's plan job and the README's "The deployment's own record holds it" at main's head, and report them quoted, with the commit, before writing anything. Stop if drift.yml's masking is not as the record says. Then sections 4 and 5, on branch session-8-mask: one pull request into main, naming pr-yml-mask-every-function-url and line-204-update. Codex CLI reads its diff read-only (D6) before you report. Never write a real function URL anywhere. Do not merge.
+Session 8 of rnv-color-mcp-aws, by this plan as approved. Start at section 2: read drift.yml's masking, pr.yml's plan job and the README's "The deployment's own record holds it" at main's head, and report them quoted, with the commit, before writing anything. Stop if drift.yml's masking is not as the record says. Then sections 4 and 5, D1 to D4: commit in your clone, one commit per decision where they separate. No push, no pull request. Never write a real function URL anywhere.
 ```
 
-Close the environment when its work is committed and proposed: the branch pushed and the pull request open.
+Close the environment when its work is committed and proposed.
 
-### Y2: Look at the plan's log (L1)
-**Where:** [GitHub, pull requests](https://github.com/RNVizion/rnv-color-mcp-aws/pulls)
+### Y2: The branch, landed, backed up, and its pull request
+**Where:** the dashboard: Projects, Projects
 **Needs:** Y1
 **Confirmed by:** your tick
 
-Open the Session 8 pull request, go to **Checks**, then **pr**, then **plan**, and do L1 below.
+1. In **rnv-color-mcp-aws**'s window, press **New branch…** and name it `session-8-mask`.
+2. On **Work**, **Environments**, find the Session 8 environment's row and press **Land…**, onto `session-8-mask`.
+3. Back in rnv-color-mcp-aws's window, press **Back up now** with **GitHub** ticked. This makes the branch on GitHub.
+4. Press **Open pull request…**, from `session-8-mask` into `main`, its body naming both queue items: `pr-yml-mask-every-function-url` and `line-204-update`.
 
-### Y3: Merge the pull request
-**Where:** [GitHub, pull requests](https://github.com/RNVizion/rnv-color-mcp-aws/pulls)
+### Y3: The read, in an environment of its own (D6)
+**Where:** the dashboard: Plan, Plans
 **Needs:** Y2
 **Confirmed by:** your tick
 
-Only when every check is green and Codex CLI's findings are answered (D6): open the Session 8 pull request into `main`, press **Merge pull request**, then **Confirm merge**, then **Delete branch**.
+On **Plan**, **Plans**, find this plan's row and press **Prepare…**. Tick **Codex CLI** alone, read only. Give it this first message:
 
-### Y4: Run drift.yml once on main
-**Where:** [GitHub Actions, drift.yml](https://github.com/RNVizion/rnv-color-mcp-aws/actions/workflows/drift.yml)
+```
+Session 8's read (D6), read only. Read the diff of session-8-mask from main, in .github and scripts: pr.yml's plan job, drift.yml, scripts/mask_urls.sh and its test. Report findings, each with its file and line: any place a function URL, its id, an ARN, the account number or the state bucket could still reach a job summary, a log or an issue body unmasked; any change to what drift.yml prints; whether the test would fail if the mask were removed. Change nothing.
+```
+
+Close it when its report is in. If it found nothing, go on to Y5.
+
+### Y4: Any finding fixed, in an environment
+**Where:** the dashboard: Projects, Projects
 **Needs:** Y3
+**Confirmed by:** your tick
+
+If Y3 found nothing, tick this and go on. Otherwise:
+
+1. Check that **rnv-color-mcp-aws**'s window shows it on `session-8-mask`. If it doesn't, press **Switch to…** and pick `session-8-mask`. Prepare starts an environment from the branch the clone has checked out, and Land lands on the branch it's on.
+2. On **Plan**, **Plans**, find this plan's row and press **Prepare…**. Tick **Claude Code** alone, and give it this first message, with Codex CLI's findings pasted under it:
+
+```
+Session 8's fixes, on session-8-mask. Fix each of Codex CLI's findings below, one commit per finding, or say why a finding needs no change. No push, no pull request. Never write a real function URL anywhere.
+```
+
+3. Close it when its work is committed and proposed. Then, on **Work**, **Environments**, its row, press **Land…** onto `session-8-mask`.
+4. In rnv-color-mcp-aws's window, press **Back up now** with **GitHub** ticked. This updates the pull request, and its checks run again.
+
+### Y5: Look at the plan's log (L1)
+**Where:** [GitHub, pull requests](https://github.com/RNVizion/rnv-color-mcp-aws/pulls)
+**Needs:** Y4
+**Confirmed by:** your tick
+
+Open the Session 8 pull request, go to **Checks**, then **pr**, then **plan**, on its last push, and do L1 below.
+
+### Y6: Merge, in the dashboard
+**Where:** the dashboard: Projects, Projects
+**Needs:** Y5
+**Confirmed by:** your tick
+
+In **rnv-color-mcp-aws**'s window, open the Session 8 pull request. Once its checks agree, press **Merge…**. Then press **Remove the branch…** for `session-8-mask`, then **Bring in**, so that the PC's `main` holds the merge.
+
+### Y7: Run drift.yml once on main
+**Where:** [GitHub Actions, drift.yml](https://github.com/RNVizion/rnv-color-mcp-aws/actions/workflows/drift.yml)
+**Needs:** Y6
 **Confirmed by:** your tick
 
 Press **Run workflow** (right), set **Use workflow from** to `main`, and press the green **Run workflow**. When the run finishes, open it and read its summary: green, and every function URL masked. Its `drift` and `findings` jobs run on `main` alone, so this is the first run of D1's shared masker in `drift.yml`. It opens no issue unless the drift is real. If it does open one, read the issue before anything else.
 
-### Y5: Read the deploy run on the merge
+### Y8: Read the deploy run on the merge
 **Where:** [GitHub Actions, deploy.yml](https://github.com/RNVizion/rnv-color-mcp-aws/actions/workflows/deploy.yml)
-**Needs:** Y3
+**Needs:** Y6
 **Confirmed by:** your tick
 
 Open the top run, whose commit is the merge, and wait for it to finish. It should be green, with apply `0 added, 0 changed, 0 destroyed`, the function URL `probe: 11 passed, 0 failed`, and a second plan of *No changes*. Copy its summary and its run number (in the address, after `/runs/`).
 
-### Y6: Bring the result to the well
+### Y9: Bring the result to the well
 **Where:** the dashboard: Wells, Wells
-**Needs:** Y4, Y5
+**Needs:** Y7, Y8
 **Confirmed by:** your tick
 
-Open the Color MCP well's conversation and paste in the deploy run's summary and number, the drift run's number and what it found, the merge commit and the PR number. From these it drafts the deployment record rev 6 and puts both queue items to you to close.
+Open the Color MCP well's conversation and paste in the deploy run's summary and number, the drift run's number and what it found, the merge commit, the PR number, and Codex CLI's findings with what was done for each. From these it drafts the deployment record rev 6 and puts both queue items to you to close.
 
 ## Looks
 
@@ -152,13 +191,13 @@ Changed:
           "repo": "C:\\RNV\\Dev\\software\\ai-services\\rnv-color-mcp-aws",
           "path": ".github",
           "mode": "read",
-          "why": "D6: pr.yml and drift.yml in the pull request's diff"
+          "why": "D6: pr.yml and drift.yml in session-8-mask's diff from main"
         },
         {
           "repo": "C:\\RNV\\Dev\\software\\ai-services\\rnv-color-mcp-aws",
           "path": "scripts",
           "mode": "read",
-          "why": "D6: mask_urls.sh and its test in the pull request's diff"
+          "why": "D6: mask_urls.sh and its test in session-8-mask's diff from main"
         }
       ]
     }

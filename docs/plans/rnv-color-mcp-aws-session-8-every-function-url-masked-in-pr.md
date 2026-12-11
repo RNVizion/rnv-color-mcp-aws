@@ -90,13 +90,17 @@ Close the environment when its work is committed and proposed.
 **Needs:** Y2
 **Confirmed by:** your tick
 
-On **Plan**, **Plans**, find this plan's row and press **Prepare…**. Tick **Codex CLI** alone, read only. Give it this first message:
+An environment's clone begins from a single commit, so Codex CLI can't diff `session-8-mask` from `main` itself. It's given the diff as a file.
+
+1. Open `https://github.com/RNVizion/rnv-color-mcp-aws/pull/<the PR's number>.diff`, using the number of the pull request opened at Y2, and save it on this PC as `session-8.diff`.
+2. Check that **rnv-color-mcp-aws**'s window (the dashboard: Projects, Projects) still shows it on `session-8-mask`, so the clone begins from the branch.
+3. On **Plan**, **Plans**, find this plan's row and press **Prepare…**. Tick **Codex CLI** alone, read only. Press **Give a file…**, add `session-8.diff`, and tick it **logic**. A given file counts as creative unless ticked, and Codex CLI is never given creative work. Give it this first message:
 
 ```
-Session 8's read (D6), read only. Read the diff of session-8-mask from main, in .github and scripts: pr.yml's plan job, drift.yml, scripts/mask_urls.sh and its test. Report findings, each with its file and line: any place a function URL, its id, an ARN, the account number or the state bucket could still reach a job summary, a log or an issue body unmasked; any change to what drift.yml prints; whether the test would fail if the mask were removed. Change nothing.
+Session 8's read (D6), read only. The pull request's diff from main is in the given file session-8.diff; read it there, and read the files it touches as they stand on session-8-mask in your clone, in .github and scripts: pr.yml's plan job, drift.yml, scripts/mask_urls.sh and its test. Report findings, each with its file and line: any place a function URL, its id, an ARN, the account number or the state bucket could still reach a job summary, a log or an issue body unmasked; any change to what drift.yml prints; whether the test would fail if the mask were removed. Change nothing.
 ```
 
-Close it when its report is in. If it found nothing, go on to Y5.
+4. Close it when its report is in. If it found nothing, Y4 is ticked and you go on to Y5.
 
 ### Y4: Any finding fixed, in an environment
 **Where:** the dashboard: Projects, Projects

@@ -2,7 +2,7 @@
 
 **Status:** drafted, 11 December 2026 (clock-read, 20:10 UTC / 15:10 EST), on Chris's words of 11 Dec: "lets make a plan to fix both of those items in one run". **Not approved** until Chris approves it in the window.
 
-**Built from:** the color-mcp well's queue at rnv-vault@59d0f07 (items `pr-yml-mask-every-function-url` and `line-204-update`); the deployment record `wells/color-mcp/rnv-color-mcp-aws-deployment.md` at _directorate@28c93be2 (rev 5), its `pr.yml` and `drift.yml` rows and Sessions 5 to 7; the AI Engineering Practices at rnv-canon@3669ee0; Chris's word of 11 Dec that "D9 section E" is the README's run 3 entry, "3. A pin that cannot run", already in the README. **Not read for this plan:** rnv-color-mcp-aws itself. No line of `pr.yml`, `drift.yml` or the README has been seen here. Section 2 says what the agent reads before it writes.
+**Built from:** the color-mcp well's queue at rnv-vault@59d0f07 (items `pr-yml-mask-every-function-url` and `line-204-update`); the deployment record `wells/color-mcp/rnv-color-mcp-aws-deployment.md` at _directorate@28c93be2 (rev 5), its `pr.yml` and `drift.yml` rows and Sessions 5 to 7; the AI Engineering Practices at rnv-canon@3669ee0; Chris's reading of `drift.yml` at `a61f929` (lines 73 and 296), 11 Dec; Chris's word of 11 Dec that "D9 section E" is the README's run 3 entry, "3. A pin that cannot run", already in the README. **Not read for this plan:** rnv-color-mcp-aws itself. No line of `pr.yml`, `drift.yml` or the README has been seen here. Section 2 says what the agent reads before it writes.
 
 **Answers:** `pr-yml-mask-every-function-url`
 
@@ -22,6 +22,7 @@ What doesn't change: Terraform (`stack/`, `bootstrap/`), `deploy.yml`, the image
 - `drift.yml` masks every function URL by its hostname's shape and prints the plan's log masked (`9e89b11`). Its issue bodies hold structured fields only, and a body still naming a URL, an ARN, twelve lone digits or the bucket is withheld.
 - `image.yml` tests the probe and the token script, so a home for script tests exists.
 - `main` was at `a61f929` (#13's merge) at Session 7's close.
+- **Measured by Chris, 11 Dec, in `drift.yml` at `a61f929`:** the `drift` and `findings` jobs run only on `main` (`if: github.ref == 'refs/heads/main'`, lines 73 and 296). On a branch only `currency` runs, so D1's change to `drift.yml` can be exercised only after the merge (Y4).
 
 **For the agent to read first, at `main`'s head, and quote in its first report before writing anything:**
 - `drift.yml`: the masking step or steps, the hostname pattern exactly as written, where it's applied (summary, log, issue bodies), and how the plan's log is printed masked.
@@ -56,7 +57,7 @@ None.
 6. D4: edits the README.
 7. Commits, one commit per decision where they separate cleanly, and opens the pull request against `main`, its body naming both queue item ids. It never writes a real function URL anywhere: not in a commit message, the body, the test or a comment.
 8. Hands the diff to Codex CLI (D6) and reports its findings to Chris with what it changed for each.
-9. Closes its report with what the well's conversation will need: the PR number, its head commit, Codex CLI's findings and what was done with each, and the masker's pattern as written. Once Chris has merged (Y4) and read the deploy (Y5), the well's conversation drafts the deployment record rev 6 from these and puts both queue items to Chris to close as done.
+9. Closes its report with what the well's conversation will need: the PR number, its head commit, Codex CLI's findings and what was done with each, and the masker's pattern as written. Once Chris has merged (Y3), run `drift.yml` on `main` (Y4) and read the deploy (Y5), the well's conversation drafts the deployment record rev 6 from these and puts both queue items to Chris to close as done.
 
 The agent never: changes `stack/`, `bootstrap/`, `deploy.yml` or any secret; runs anything against AWS; merges.
 
@@ -75,40 +76,40 @@ Session 8 of rnv-color-mcp-aws, by this plan as approved. Start at section 2: re
 
 Close the environment when its work is committed and proposed: the branch pushed and the pull request open.
 
-### Y2: Run drift.yml once on the branch
-**Where:** [GitHub Actions, drift.yml](https://github.com/RNVizion/rnv-color-mcp-aws/actions/workflows/drift.yml)
-**Needs:** Y1
-**Confirmed by:** your tick
-
-Press **Run workflow** (right), set **Use workflow from** to `session-8-mask`, and press the green **Run workflow**. When the run finishes, open it and read its summary: green, the same as before Session 8, every URL masked. Off `main` it writes its summary only and opens no issue.
-
-### Y3: Look at the plan's log (L1)
+### Y2: Look at the plan's log (L1)
 **Where:** [GitHub, pull requests](https://github.com/RNVizion/rnv-color-mcp-aws/pulls)
 **Needs:** Y1
 **Confirmed by:** your tick
 
 Open the Session 8 pull request, go to **Checks**, then **pr**, then **plan**, and do L1 below.
 
-### Y4: Merge the pull request
+### Y3: Merge the pull request
 **Where:** [GitHub, pull requests](https://github.com/RNVizion/rnv-color-mcp-aws/pulls)
-**Needs:** Y2, Y3
+**Needs:** Y2
 **Confirmed by:** your tick
 
 Only when every check is green and Codex CLI's findings are answered (D6): open the Session 8 pull request into `main`, press **Merge pull request**, then **Confirm merge**, then **Delete branch**.
 
+### Y4: Run drift.yml once on main
+**Where:** [GitHub Actions, drift.yml](https://github.com/RNVizion/rnv-color-mcp-aws/actions/workflows/drift.yml)
+**Needs:** Y3
+**Confirmed by:** your tick
+
+Press **Run workflow** (right), set **Use workflow from** to `main`, and press the green **Run workflow**. When the run finishes, open it and read its summary: green, and every function URL masked. Its `drift` and `findings` jobs run on `main` alone, so this is the first run of D1's shared masker in `drift.yml`. It opens no issue unless the drift is real. If it does open one, read the issue before anything else.
+
 ### Y5: Read the deploy run on the merge
 **Where:** [GitHub Actions, deploy.yml](https://github.com/RNVizion/rnv-color-mcp-aws/actions/workflows/deploy.yml)
-**Needs:** Y4
+**Needs:** Y3
 **Confirmed by:** your tick
 
 Open the top run, whose commit is the merge, and wait for it to finish. It should be green, with apply `0 added, 0 changed, 0 destroyed`, the function URL `probe: 11 passed, 0 failed`, and a second plan of *No changes*. Copy its summary and its run number (in the address, after `/runs/`).
 
 ### Y6: Bring the result to the well
 **Where:** the dashboard: Wells, Wells
-**Needs:** Y5
+**Needs:** Y4, Y5
 **Confirmed by:** your tick
 
-Open the Color MCP well's conversation and paste in the deploy run's summary and number, the merge commit and the PR number. From these it drafts the deployment record rev 6 and puts both queue items to you to close.
+Open the Color MCP well's conversation and paste in the deploy run's summary and number, the drift run's number and what it found, the merge commit and the PR number. From these it drafts the deployment record rev 6 and puts both queue items to you to close.
 
 ## Looks
 

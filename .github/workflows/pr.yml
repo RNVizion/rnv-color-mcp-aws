@@ -338,7 +338,6 @@ jobs:
         working-directory: aws
         run: |
           set -euo pipefail
-          account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
           stack_image() {
             local tag digest deployed
             tag=$(bash scripts/image_tag.sh .)
@@ -360,14 +359,26 @@ jobs:
               cat "$RUNNER_TEMP/ecr.err" >&2; return 1
             fi
           }
+          # A pull request's log and summary are public. GitHub's masks know only
+          # the values read before the plan, so everything Terraform prints goes
+          # through scripts/redact_plan.sh as well, which takes out every
+          # function URL by its host's shape (a replaced URL's among them), the
+          # state's own id, the bucket's name and the account's number.
           url_id=""
           for d in $TF_DIRS; do
             echo "::group::$d"
-            terraform -chdir="$d" init -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET"
+            if ! terraform -chdir="$d" init -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET" > "$RUNNER_TEMP/init-$d.txt" 2>&1; then
+              URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/init-$d.txt"
+              echo "::endgroup::"
+              echo "terraform init of $d failed" >&2
+              exit 1
+            fi
+            URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/init-$d.txt"
             vars=(); image_note=""
             if [ "$d" = stack ]; then
               # Codex #5: the deployed function URL, read from the state and masked
-              # before the plan runs, and taken out of the summary by hand. The
+              # before the plan runs; the redactor takes it out of what is
+              # printed, with any other function URL. The
               # output is sensitive, so a plan does not print it; this is for
               # anything that would.
               #
@@ -392,18 +403,19 @@ jobs:
             terraform -chdir="$d" plan -lock=false -no-color "${vars[@]}" > "$RUNNER_TEMP/plan-$d.txt" 2>&1
             rc=$?
             set -e
+            # The plan is redacted once; the log and the summary both get that.
+            # Should the redactor fail, the step fails with nothing printed.
+            URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/plan-$d.txt" > "$RUNNER_TEMP/plan-$d.redacted.txt"
+            cat "$RUNNER_TEMP/plan-$d.redacted.txt"
             echo "::endgroup::"
-            # The summary is not masked as the log is: the number, the name and the
-            # URL's id are taken out by hand.
             {
               echo "### terraform plan: \`$d\`"
               if [ -n "$image_note" ]; then echo; echo "$image_note"; echo; fi
               echo '```'
-              sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g" \
-                  ${url_id:+-e "s/$url_id/<url-id>/g"} "$RUNNER_TEMP/plan-$d.txt"
+              cat "$RUNNER_TEMP/plan-$d.redacted.txt"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            cat "$RUNNER_TEMP/plan-$d.txt"
+            # terraform's own exit code, not the redactor's.
             [ "$rc" -eq 0 ] || exit "$rc"
           done
 

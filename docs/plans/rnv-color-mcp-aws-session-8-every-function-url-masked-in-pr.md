@@ -144,9 +144,9 @@ On the pull request: `image`'s log shows the redactor's tests all passed; `pr / 
 ## Approval
 
 ```
-Name:
-Date:
-Changed:
+Name: Christian Smith
+Date: 12/17/2026
+Changed: None
 ```
 
 ```rnv-sheet

@@ -14,7 +14,7 @@ This repository holds no server code. It builds `rnv-color-mcp` at the commit in
 | `scripts/test_probe.py` | The probe's tests, run against a stand-in server, showing that each probe can fail |
 | `scripts/mint_token.sh` | Mints a token for the server's own auth with `openssl` alone: RS256, ten minutes, the scopes it is given. The signing key is read from file descriptor 3, never an argument or a file |
 | `scripts/test_mint_token.sh` | The token script's tests, against keys they make and remove |
-| `.github/workflows/image.yml` | Runs on every pull request and every push to `main`: builds the image, runs it as Lambda would, tests the probe and the token script, and probes the image twice, auth off and auth on (against a key pair made in the job and thrown away). Where a pull request moves `app/PIN`, its summary also lists the tools the bump adds, removes and changes (information, not a gate) |
+| `.github/workflows/image.yml` | Runs on every pull request and every push to `main`: builds the image, runs it as Lambda would, tests the pin's reader, the redactor, the probe and the token script, and probes the image twice, auth off and auth on (against a key pair made in the job and thrown away). Where a pull request moves `app/PIN`, its summary also lists the tools the bump adds, removes and changes (information, not a gate) |
 | `bootstrap/` | The one configuration applied by hand: the state bucket, GitHub's OIDC provider, the plan, deploy and function roles, and the ECR repository. See *Bootstrap, once* |
 | `.github/workflows/pr.yml` | Runs on every pull request: `terraform fmt`, `init`, `validate` and `tflint` with no AWS access (`terraform`); `trivy config` in a job with no AWS and no token (`trivy`); then `terraform plan` of `bootstrap` and `stack` with the plan role over OIDC, no key stored anywhere (`plan`). `plan` runs only for a pull request from a branch of this repository that its owner opened and pushed; any other fails at its first step and says why |
 | `stack/` | The service: the Lambda function, its function URL, the URL's two permissions and its log group. See *The service* |
@@ -23,6 +23,8 @@ This repository holds no server code. It builds `rnv-color-mcp` at the commit in
 | `scripts/image_tag.sh` | Prints the image's tag: what it was built from |
 | `scripts/read_pin.sh` | The one reader of `app/PIN`: prints its short and full commit, or refuses the line and says why. `image.yml`, `deploy.yml` and `image_tag.sh` read the pin through it alone, so a line one of them refuses, all of them refuse |
 | `scripts/test_read_pin.sh` | The reader's tests, run by `image.yml` before it reads the pin |
+| `scripts/redact_plan.sh` | The one redactor: reads text on standard input and prints it with every Lambda function URL replaced by its hostname's shape (`<url-id>.lambda-url.<region>.on.aws`), whatever its id, and the state's own URL id, the state bucket's name and any twelve digits standing alone (the account's number) replaced by `<url-id>`, `<state-bucket>` and `<account>`. It takes `TF_STATE_BUCKET` and `URL_ID` from its environment, never as arguments, and refuses an empty `TF_STATE_BUCKET`, printing nothing. `pr.yml`, `deploy.yml` and `drift.yml` send everything Terraform prints through it, to the log and the summary alike, and hold no redaction of their own |
+| `scripts/test_redact_plan.sh` | The redactor's tests, on made-up text alone and with no AWS, run by `image.yml`. They also fail if a workflow holds a redaction of its own |
 
 ## Build and probe it locally
 
@@ -164,7 +166,7 @@ A merge to `main` runs `deploy.yml`. It runs one deploy at a time and never canc
 6. compares the `tools/list` of the digest running locally, auth off, with the URL's, asked with the `read write` token: names, descriptions and input schemas. Any difference fails the run;
 7. plans `stack/` again, which must show no changes.
 
-On a pull request, `pr.yml` plans `stack/` against the image the merge would deploy, with the function URL read from the state as `auth_url`. If ECR holds this commit's tag, it plans against that image. If not (a new pin or a new Dockerfile), it plans against the image deployed now. Before the first deploy, it plans against the tag the merge will push. The plan's summary says which of the three it used. The plan role reads the state, and the plan runs the pull request's own Terraform, so `plan` runs only for the owner's own pull request from a branch here (above).
+On a pull request, `pr.yml` plans `stack/` against the image the merge would deploy, with the function URL read from the state as `auth_url`. If ECR holds this commit's tag, it plans against that image. If not (a new pin or a new Dockerfile), it plans against the image deployed now. Before the first deploy, it plans against the tag the merge will push. The plan's summary says which of the three it used. The plans of `bootstrap` and `stack` reach the job's log and its summary only through `scripts/redact_plan.sh`, so no function URL is published, not even one the state does not hold; GitHub's masks stay as a second layer. The plan role reads the state, and the plan runs the pull request's own Terraform, so `plan` runs only for the owner's own pull request from a branch here (above).
 
 ### How to read the deploy run
 
@@ -194,15 +196,15 @@ With auth on, the probe's eleven are D5's four cases above, then today's probe w
 
 The run's job names *deploy* as its environment; without it, the deploy role refuses the run.
 
-Under the table are the apply's and the second plan's output, with the account's number, the state bucket's name and the URL's id replaced by `<account>`, `<state-bucket>` and `<url-id>`. The digest and the tag carry none of them.
+Under the table are the apply's and the second plan's output, as `scripts/redact_plan.sh` leaves them, and the job's log gets the same: every function URL replaced by its hostname's shape, `<url-id>.lambda-url.<region>.on.aws`, and the account's number, the state bucket's name and the state's URL id by `<account>`, `<state-bucket>` and `<url-id>`. The digest and the tag carry none of them.
 
-**The function URL is not written in this repository, nor in any run's log or summary.** The stack's output is sensitive, so Terraform prints `(sensitive value)`; the workflows read it from the state and mask it before anything can print it, so the log shows `***` where it would be. Read it in CloudShell:
+**The function URL is not written in this repository, nor in any run's log or summary.** The stack's output is sensitive, so Terraform prints `(sensitive value)`; the workflows read it from the state and mask it before anything can print it, and send what Terraform prints through `scripts/redact_plan.sh`, which takes out any function URL by its hostname's shape, so a URL the state does not hold (a replaced one, or one changed in the console) is taken out too. Read it in CloudShell:
 
 ```bash
 aws lambda get-function-url-config --function-name rnv-color-mcp-aws --region us-east-2 --query FunctionUrl --output text
 ```
 
-The deployment's own record holds it.
+It is written in no record: CloudShell is the one place to read it.
 
 ## The warnings
 
@@ -223,7 +225,7 @@ Each warning is an **issue**, one per kind, titled by it. A run opens the issue 
 
 **Only the run's own issues.** The run touches only issues that `github-actions[bot]` opened. Anyone can open an issue in a public repository, under any title, and the run never rewrites or closes such an issue. No issue body carries the account's number, the state bucket's name or a function URL. Three things keep them out (Codex's D5 findings):
 
-- **The plan is redacted before it is printed anywhere.** Every function URL is replaced by its hostname's shape (`*.lambda-url.<region>.on.aws`), not only the one the state holds, so a plan that would replace the URL does not publish the new one. The state bucket's name, and any twelve digits standing alone (the account's number in an ARN or ECR's host) are replaced too. The job's log and the run's summary both get the redacted plan.
+- **The plan is redacted before it is printed anywhere**, by `scripts/redact_plan.sh`, the same redactor as `pr.yml`'s and `deploy.yml`'s. Every function URL is replaced by its hostname's shape (`*.lambda-url.<region>.on.aws`), not only the one the state holds, so a plan that would replace the URL does not publish the new one. The state bucket's name, and any twelve digits standing alone (the account's number in an ARN or ECR's host) are replaced too. The job's log and the run's summary both get the redacted plan.
 - **Issue bodies carry structured fields, not free text from outside.** These are commit hashes, phase numbers, severity counts, CVE and advisory ids, digests and dates. Commit titles and package metadata are not quoted.
 - **`issues` checks every body before it writes it.** A body naming a function URL, an ARN, twelve digits standing alone or the state bucket's name is withheld. The issue is still opened or kept, says its text was withheld, and links the run. The job holds the repository secret `TF_STATE_BUCKET` for this check alone, and no AWS credential.
 

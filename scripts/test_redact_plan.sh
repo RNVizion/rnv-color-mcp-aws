@@ -125,5 +125,111 @@ for wf in pr.yml drift.yml deploy.yml; do
   fi
 done
 
+# tf_raw FILE: Terraform's output reaches no log but through the script. Prints
+# each offence, and exits 1 if there is one, 2 if FILE holds no terraform init,
+# plan or apply at all (a check that found nothing to check proves nothing):
+#
+#   - a terraform init, plan or apply (at a command's place, not in an echo's
+#     text) whose standard output is not sent to a file, or whose standard error
+#     is not sent after it (2>&1);
+#   - a file that output was sent to, named anywhere else in FILE but as the
+#     script's standard input (`redact_plan.sh < FILE`): a cat, head, tee or cp
+#     of it prints, or carries, Terraform's raw output.
+#
+# Lines ending in a backslash are read joined to the next; comments are skipped.
+# Left out: `init -backend=false`, which reads no state and holds no
+# credentials (pr.yml's validate, whose output is printed as it is on purpose).
+tf_raw() {
+  perl -e '
+    my ($file) = @ARGV;
+    open my $fh, "<", $file or die "$file: $!\n";
+    my (@lines, $buf, $start);
+    $buf = "";
+    while (my $l = <$fh>) {
+      chomp $l;
+      $start = $. if $buf eq "";
+      if ($l =~ s/\\\s*$//) { $buf .= "$l "; next; }
+      push @lines, [$start, $buf . $l]; $buf = "";
+    }
+    push @lines, [$start, $buf] if $buf ne "";
+    my (@bad, %files, %strip, $found);
+    for my $i (0 .. $#lines) {
+      my ($n, $t) = @{$lines[$i]};
+      next if $t =~ /^\s*#/;
+      while ($t =~ /(?:^|[;&|(!]|\b(?:if|then|do|else|time))\s*terraform\s+(?:-\S+\s+)*(init|plan|apply)(?=\s|$)/g) {
+        my $sub = $1;
+        (my $cmd = substr($t, pos($t))) =~ s/\s*(?:;|&&|\|\||\||\bthen\b|\)).*//s;
+        next if $sub eq "init" && $cmd =~ /(?:^|\s)-backend=false(?:\s|$)/;
+        $found++;
+        if ($cmd =~ /(?<![0-9&>])(>>?\s*(?:"([^"]+)"|([^\s"&]\S*)))/) {
+          my ($redir, $f) = ($1, defined $2 ? $2 : $3);
+          my $after = substr($cmd, $+[0]);
+          if ($f =~ m{^/dev/}) {
+            push @bad, "line $n: terraform $sub sent to $f, not a file";
+          } elsif ($after !~ /(?:^|\s)2>&1(?:\s|$)/) {
+            push @bad, "line $n: terraform $sub: its standard error is not sent to $f";
+          } else {
+            $files{$f} = 1; push @{$strip{$i}}, $redir;
+          }
+        } else {
+          push @bad, "line $n: terraform $sub: its output is not sent to a file";
+        }
+      }
+    }
+    for my $i (0 .. $#lines) {
+      my ($n, $t) = @{$lines[$i]};
+      next if $t =~ /^\s*#/;
+      for my $s (@{$strip{$i} || []}) { $t =~ s/\Q$s\E//; }
+      for my $f (sort keys %files) {
+        (my $u = $t) =~ s/redact_plan\.sh\s*<\s*"?\Q$f\E"?//g;
+        push @bad, "line $n: $f, terraform output, named but not as scripts/redact_plan.sh'"'"'s input" if index($u, $f) >= 0;
+      }
+    }
+    print "$_\n" for @bad;
+    exit 1 if @bad;
+    exit 2 unless $found;
+    exit 0;
+  ' "$1"
+}
+
+# tf_check NAME FILE WANT: tf_raw FILE must exit WANT (0 or 1), and say why when 1.
+tf_check() {
+  runs=$((runs + 1))
+  local out rc
+  out=$(tf_raw "$2" 2>&1); rc=$?
+  if [ "$rc" -eq "$3" ] && { [ "$3" -eq 0 ] || [ -n "$out" ]; }; then
+    echo "ok   $1"
+  else
+    echo "FAIL $1: exit $rc, wanted $3"; [ -z "$out" ] || echo "$out" | sed 's/^/       /'; fails=$((fails + 1))
+  fi
+}
+
+# The check itself, on made-up workflow lines: it passes the right shape and
+# finds each wrong one, so a pass on the real workflows means something.
+fixture() { local name=$1; shift; printf '%s\n' "$@" > "$tmp/$name.yml"; }
+good_plan='          terraform -chdir="$d" plan -no-color "${vars[@]}" > "$RUNNER_TEMP/p-$d.txt" 2>&1'
+good_read='          URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/p-$d.txt" > "$RUNNER_TEMP/p-$d.redacted.txt"'
+fixture good "$good_plan" "$good_read" '          cat "$RUNNER_TEMP/p-$d.redacted.txt"' \
+  '            echo "\`terraform plan -detailed-exitcode\` of \`$1\` exited **2**"' \
+  '          terraform -chdir="$d" init -backend=false -lockfile=readonly'
+fixture raw "$good_plan" "$good_read" '          cat "$RUNNER_TEMP/p-$d.txt"'
+fixture straight '          terraform -chdir="$d" init -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET"'
+fixture stderr '          terraform -chdir=stack apply -auto-approve > "$RUNNER_TEMP/a.txt"' \
+  '          bash scripts/redact_plan.sh < "$RUNNER_TEMP/a.txt"'
+fixture tee '          terraform -chdir=stack plan -no-color 2>&1 | tee "$RUNNER_TEMP/p.txt"'
+fixture joined '          terraform -chdir=stack \' '            apply -auto-approve -no-color'
+tf_check "check: the redacted shape passes" "$tmp/good.yml" 0
+tf_check "check: a cat of the raw file is found" "$tmp/raw.yml" 1
+tf_check "check: an init printing straight to the log is found" "$tmp/straight.yml" 1
+tf_check "check: standard error left to the log is found" "$tmp/stderr.yml" 1
+tf_check "check: a plan piped to tee is found" "$tmp/tee.yml" 1
+tf_check "check: an apply over two lines is found" "$tmp/joined.yml" 1
+
+# Each workflow that runs Terraform sends its init, plan and apply to a file,
+# and prints that file only through the script.
+for wf in pr.yml drift.yml deploy.yml; do
+  tf_check "$wf prints no terraform init, plan or apply output but through scripts/redact_plan.sh" "$workflows/$wf" 0
+done
+
 echo "$((runs - fails)) of $runs passed"
 [ "$fails" -eq 0 ]

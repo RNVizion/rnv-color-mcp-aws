@@ -356,6 +356,10 @@ jobs:
               URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/output-image.err" >&2
               [ "$out_rc" -eq 0 ] || exit "$out_rc"
               if [ -n "$deployed" ]; then
+                # Refused unless a digest, as ECR's is above, and never printed:
+                # the state's value is not known to be safe to show.
+                [[ "$deployed" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+                  echo "the stack's state holds an image_digest that is not sha256: and 64 hex; refused, not printed" >&2; return 1; }
                 image=$deployed
                 image_note="Planned against **the image deployed now**, \`$deployed\`: this commit's tag \`$tag\` is not in ECR yet. The merge builds and pushes it, and deploys its digest, so the function's image changes there too."
               else

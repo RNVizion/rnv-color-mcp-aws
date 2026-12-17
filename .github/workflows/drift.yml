@@ -633,11 +633,18 @@ jobs:
           # account's number among them) or the state bucket's name is withheld
           # whole, and the issue says so; the finding's kind is still opened or
           # kept.
+          #
+          # With TF_STATE_BUCKET empty no body can be checked for the bucket's
+          # name, so every body is taken to leak, and is withheld.
+          if [ -z "$TF_STATE_BUCKET" ]; then
+            echo "TF_STATE_BUCKET is empty in this job, so no issue body can be checked for the state bucket's name: every body found is withheld" >&2
+          fi
           leaks() {  # text: true when it names any of them
+            [ -n "$TF_STATE_BUCKET" ] || return 0
             # This run's own link is taken out first: its id may reach twelve digits.
             set -- "${1//"$run_url"/<run>}"
             grep -qiE '[a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws|arn:aws[a-z-]*:|(^|[^0-9A-Za-z])[0-9]{12}([^0-9A-Za-z]|$)' <<<"$1" && return 0
-            [ -n "$TF_STATE_BUCKET" ] && grep -qiF -- "$TF_STATE_BUCKET" <<<"$1" && return 0
+            grep -qiF -- "$TF_STATE_BUCKET" <<<"$1" && return 0
             return 1
           }
           gh api "$api?state=open&per_page=100" --paginate \
@@ -651,7 +658,12 @@ jobs:
               found)
                 if leaks "$text"; then
                   withheld=", **its body withheld**"
-                  text="This run found \`$title\`, but its finding named a function URL, an ARN, an account's number or the state bucket's name, so its text is withheld here. Read the finding in [the run]($run_url); a redaction in drift.yml missed it, and wants fixing."
+                  if [ -z "$TF_STATE_BUCKET" ]; then
+                    echo "$title: its body is withheld: TF_STATE_BUCKET is empty, so it could not be checked for the state bucket's name" >&2
+                    text="This run found \`$title\`, but its text could not be checked for the state bucket's name (TF_STATE_BUCKET was not given to the issues job), so it is withheld here. Read the finding in [the run]($run_url)."
+                  else
+                    text="This run found \`$title\`, but its finding named a function URL, an ARN, an account's number or the state bucket's name, so its text is withheld here. Read the finding in [the run]($run_url); a redaction in drift.yml missed it, and wants fixing."
+                  fi
                 fi
                 body=$(printf '%s\n\n---\nWritten by drift.yml, [run %s](%s), %s. The run opens this issue, replaces this body each week and closes it when it finds this gone; an edit here is overwritten.\n' \
                   "$text" "$GITHUB_RUN_ID" "$run_url" "$(date -u +%Y-%m-%dT%H:%MZ)")

@@ -272,7 +272,7 @@ jobs:
             digest=$(digest_of "$TAG")
             how="pushed by this run"
           else
-            cat "$RUNNER_TEMP/ecr.err" >&2; exit 1
+            bash aws/scripts/redact_plan.sh < "$RUNNER_TEMP/ecr.err" >&2; exit 1
           fi
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "ECR gave no digest for $TAG: $digest" >&2; exit 1; }
           echo "DIGEST=$digest" >> "$GITHUB_ENV"

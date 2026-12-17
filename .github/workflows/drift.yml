@@ -312,6 +312,20 @@ jobs:
           echo "::add-mask::$account"
           echo "::add-mask::$AWS_ROLE_ARN"
 
+      # For scripts/redact_plan.sh alone, which ECR's error text is printed
+      # through. Before the OIDC token is asked for, as in the drift job.
+      - name: Clone this repository at the commit run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init -q aws
+          git -C aws -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C aws checkout -q --detach FETCH_HEAD
+          git -C aws log -1 --format='this repository at %H'
+
       - name: GitHub's OIDC token, to a file
         run: |
           set -euo pipefail
@@ -327,6 +341,10 @@ jobs:
       # follows its "@" is kept. Nothing AWS answers is printed whole.
       - name: Read the scan findings of the digest the function runs
         id: read
+        env:
+          # For scripts/redact_plan.sh alone, which takes the bucket's name out
+          # of ECR's error text and refuses to print it without one.
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
         run: |
           set -euo pipefail
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
@@ -336,7 +354,8 @@ jobs:
           f="$RUNNER_TEMP/findings.json"
           if ! aws ecr describe-image-scan-findings --repository-name "$REPOSITORY_NAME" \
                 --image-id "imageDigest=$digest" --output json > "$f" 2>"$RUNNER_TEMP/ecr.err"; then
-            cat "$RUNNER_TEMP/ecr.err" >&2
+            bash aws/scripts/redact_plan.sh < "$RUNNER_TEMP/ecr.err" >&2 \
+              || echo "ECR's error text is not printed: scripts/redact_plan.sh refused it" >&2
             echo "### Scan findings: **not read**: ECR refused (its log)" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi

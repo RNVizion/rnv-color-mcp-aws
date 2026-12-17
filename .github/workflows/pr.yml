@@ -363,7 +363,7 @@ jobs:
                 image_note="Planned against **the tag the merge will push**, \`$tag\`: ECR does not hold it yet and nothing is deployed. The merge pushes it and deploys its digest."
               fi
             else
-              cat "$RUNNER_TEMP/ecr.err" >&2; return 1
+              URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/ecr.err" >&2; return 1
             fi
           }
           # A pull request's log and summary are public. GitHub's masks know only

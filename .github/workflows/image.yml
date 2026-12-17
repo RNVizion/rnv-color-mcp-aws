@@ -51,6 +51,11 @@ jobs:
       - name: Test the pin's reader
         run: bash aws/scripts/test_read_pin.sh
 
+      # Made-up text alone, no AWS: every function URL taken out, the near-misses
+      # left, an empty bucket name refused, and no workflow redacting by itself.
+      - name: Test the redactor
+        run: bash aws/scripts/test_redact_plan.sh
+
       # Session 5's D3: app/PIN is read by scripts/read_pin.sh alone, here as in
       # deploy.yml and image_tag.sh, so a line plan or deploy would refuse is
       # refused here first.

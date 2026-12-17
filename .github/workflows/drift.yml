@@ -217,7 +217,10 @@ jobs:
               continue
             fi
             if [ "$d" = stack ]; then
-              outs=$(terraform -chdir=stack output -json) || outs=""
+              # terraform output's stderr to a file, printed through the redactor;
+              # a failure still leaves outs empty, as before.
+              outs=$(terraform -chdir=stack output -json 2>"$RUNNER_TEMP/output-stack.err") || outs=""
+              URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/output-stack.err" >&2
               url=$(jq -r '.function_url.value // empty' <<<"$outs" 2>/dev/null || true)
               digest=$(jq -r '.image_digest.value // empty' <<<"$outs" 2>/dev/null || true)
               if [[ "$url" =~ ^https://([a-z0-9]+)\.lambda-url\.us-east-2\.on\.aws/$ ]]; then

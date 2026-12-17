@@ -339,7 +339,14 @@ jobs:
           # after the apply: a replaced URL is not the one the function was just
           # told is its audience (D2), so it is masked, then refused by name.
           if [ "$rc" -eq 0 ]; then
-            after=$(terraform -chdir=stack output -raw function_url)
+            # terraform output's stderr to a file, printed through the
+            # redactor; a failure still ends the step with its exit code.
+            set +e
+            after=$(terraform -chdir=stack output -raw function_url 2>"$RUNNER_TEMP/output-after.err")
+            out_rc=$?
+            set -e
+            URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/output-after.err" >&2
+            [ "$out_rc" -eq 0 ] || exit "$out_rc"
             if [ "$after" != "$url" ]; then
               [[ "$after" =~ ^https://([a-z0-9]+)\. ]] && echo "::add-mask::${BASH_REMATCH[1]}"
               echo "::add-mask::$after"

@@ -347,7 +347,14 @@ jobs:
               image=$digest
               image_note="Planned against **this commit's image**, \`$tag\`, which ECR holds: \`$digest\`."
             elif grep -q ImageNotFoundException "$RUNNER_TEMP/ecr.err"; then
-              deployed=$(terraform -chdir=stack output -json | jq -r '.image_digest.value // empty')
+              # terraform output's stderr to a file, printed through the redactor;
+              # a failure still ends the step with its exit code.
+              set +e
+              deployed=$(terraform -chdir=stack output -json 2>"$RUNNER_TEMP/output-image.err" | jq -r '.image_digest.value // empty')
+              out_rc=$?
+              set -e
+              URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/output-image.err" >&2
+              [ "$out_rc" -eq 0 ] || exit "$out_rc"
               if [ -n "$deployed" ]; then
                 image=$deployed
                 image_note="Planned against **the image deployed now**, \`$deployed\`: this commit's tag \`$tag\` is not in ECR yet. The merge builds and pushes it, and deploys its digest, so the function's image changes there too."
@@ -386,7 +393,14 @@ jobs:
               # and its tokens' audience, which the function cannot name in the
               # plan that makes it. Only this region's function URL is taken;
               # anything else is refused without being printed.
-              url=$(terraform -chdir=stack output -json | jq -r '.function_url.value // empty')
+              # terraform output's stderr to a file, printed through the redactor;
+              # a failure still ends the step with its exit code.
+              set +e
+              url=$(terraform -chdir=stack output -json 2>"$RUNNER_TEMP/output-url.err" | jq -r '.function_url.value // empty')
+              out_rc=$?
+              set -e
+              URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/output-url.err" >&2
+              [ "$out_rc" -eq 0 ] || exit "$out_rc"
               if [[ "$url" =~ ^https://([a-z0-9]+)\.lambda-url\.us-east-2\.on\.aws/$ ]]; then
                 url_id=${BASH_REMATCH[1]}
                 echo "::add-mask::$url_id"

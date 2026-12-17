@@ -304,11 +304,18 @@ jobs:
         working-directory: aws
         run: |
           set -euo pipefail
-          account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
-          redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g"; }
+          # Everything Terraform prints here goes through scripts/redact_plan.sh,
+          # to the log and to the summary: every function URL by its host's
+          # shape (a replaced URL's among them, which no mask knows yet), the
+          # state's own id, the bucket's name and the account's number.
           # The stack accepts a tag for a pull request's plan alone: here, only a digest.
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $DIGEST" >&2; exit 1; }
-          terraform -chdir=stack init -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET"
+          if ! terraform -chdir=stack init -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET" > "$RUNNER_TEMP/init.txt" 2>&1; then
+            bash scripts/redact_plan.sh < "$RUNNER_TEMP/init.txt"
+            echo "terraform init of stack failed" >&2
+            exit 1
+          fi
+          bash scripts/redact_plan.sh < "$RUNNER_TEMP/init.txt"
           # D2: the function cannot name its own URL in the plan that makes it,
           # so the URL is read from the state before the apply and given as
           # auth_url. Codex #5: masked, whole and by its host, before anything
@@ -320,12 +327,14 @@ jobs:
           url_id=${BASH_REMATCH[1]}
           echo "::add-mask::$url_id"
           echo "::add-mask::$url"
-          redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g" -e "s/$url_id/<url-id>/g"; }
           export TF_VAR_auth_url="${url%/}"
           set +e
           terraform -chdir=stack apply -auto-approve -no-color -var "image=$DIGEST" > "$RUNNER_TEMP/apply.txt" 2>&1
           rc=$?
           set -e
+          # Redacted once; the log and the summary both get that. Should the
+          # redactor fail, the step fails with nothing printed.
+          URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/apply.txt" > "$RUNNER_TEMP/apply.redacted.txt"
           # The stack's output is sensitive, so the apply prints none. Read again
           # after the apply: a replaced URL is not the one the function was just
           # told is its audience (D2), so it is masked, then refused by name.
@@ -334,21 +343,19 @@ jobs:
             if [ "$after" != "$url" ]; then
               [[ "$after" =~ ^https://([a-z0-9]+)\. ]] && echo "::add-mask::${BASH_REMATCH[1]}"
               echo "::add-mask::$after"
-              cat "$RUNNER_TEMP/apply.txt" | redact
+              cat "$RUNNER_TEMP/apply.redacted.txt"
               echo "the apply replaced the function URL: the function names the old one as its audience (D2). Run this workflow again to apply the new one." >&2
               echo "| Apply | **replaced the function URL**: run again (D2) |" >> "$RUNNER_TEMP/rows.md"
               exit 1
             fi
           fi
-          cat "$RUNNER_TEMP/apply.txt"
-          # The summary is not masked as the log is: the number, the name and the
-          # URL's id are taken out by hand.
+          cat "$RUNNER_TEMP/apply.redacted.txt"
           echo "| Apply | $([ "$rc" -eq 0 ] && echo "applied" || echo "**failed** ($rc)") |" >> "$RUNNER_TEMP/rows.md"
           {
             echo "<details><summary>terraform apply: <code>stack</code></summary>"
             echo
             echo '```'
-            redact < "$RUNNER_TEMP/apply.txt"
+            cat "$RUNNER_TEMP/apply.redacted.txt"
             echo '```'
             echo "</details>"
             echo
@@ -391,8 +398,9 @@ jobs:
           export RNV_PROBE_TOKEN_READ_WRITE RNV_PROBE_TOKEN_READ RNV_PROBE_TOKEN_OTHER_AUDIENCE
           tokens=(-e RNV_PROBE_TOKEN_READ_WRITE -e RNV_PROBE_TOKEN_READ -e RNV_PROBE_TOKEN_OTHER_AUDIENCE)
           url_id=$(sed -E 's|^https://([a-z0-9]+)\..*$|\1|' <<<"$FUNCTION_URL")
-          # The summary is not masked as the log is: the URL's id is taken out by hand.
-          row() { sed -e "s/$url_id/<url-id>/g" -e 's/|/\\|/g'; }
+          # The summary is not masked as the log is: each row's text goes through
+          # scripts/redact_plan.sh, then its pipes are escaped for the table.
+          row() { URL_ID="$url_id" bash aws/scripts/redact_plan.sh | sed -e 's/|/\\|/g'; }
 
           set +e
           docker run --rm -v "$PWD/aws/scripts:/scripts:ro" "${tokens[@]}" "$PROBE_RUNNER" \
@@ -429,15 +437,17 @@ jobs:
         working-directory: aws
         run: |
           set -euo pipefail
-          account=$(cut -d: -f5 <<<"$AWS_ROLE_ARN")
           url_id=$(sed -E 's|^https://([a-z0-9]+)\..*$|\1|' <<<"$FUNCTION_URL")
-          redact() { sed -e "s/$account/<account>/g" -e "s/$TF_STATE_BUCKET/<state-bucket>/g" -e "s/$url_id/<url-id>/g"; }
           set +e
           terraform -chdir=stack plan -detailed-exitcode -no-color -var "image=$DIGEST" > "$RUNNER_TEMP/replan.txt" 2>&1
           rc=$?
           set -e
-          cat "$RUNNER_TEMP/replan.txt"
-          last=$(grep -v '^[[:space:]]*$' "$RUNNER_TEMP/replan.txt" | tail -n 1 | redact)
+          # Redacted once by scripts/redact_plan.sh; the log, the row and the
+          # summary all get that. Should the redactor fail, the step fails with
+          # nothing printed.
+          URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/replan.txt" > "$RUNNER_TEMP/replan.redacted.txt"
+          cat "$RUNNER_TEMP/replan.redacted.txt"
+          last=$(grep -v '^[[:space:]]*$' "$RUNNER_TEMP/replan.redacted.txt" | tail -n 1)
           # -detailed-exitcode: 0 no changes, 2 changes, anything else an error.
           case "$rc" in
             0) verdict="" ;;
@@ -449,7 +459,7 @@ jobs:
             echo "<details><summary>terraform plan, after the apply: <code>stack</code></summary>"
             echo
             echo '```'
-            redact < "$RUNNER_TEMP/replan.txt"
+            cat "$RUNNER_TEMP/replan.redacted.txt"
             echo '```'
             echo "</details>"
             echo

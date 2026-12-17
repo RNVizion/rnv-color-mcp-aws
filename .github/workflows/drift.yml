@@ -166,20 +166,11 @@ jobs:
         working-directory: aws
         run: |
           set -euo pipefail
+          # Everything Terraform prints goes through scripts/redact_plan.sh,
+          # which takes out every function URL by its host's shape (not only
+          # the state's), the state's own id, the bucket's name and the
+          # account's number. URL_ID is the state's id once it is read.
           url_id=""
-          # Every Lambda function URL by its hostname's shape, not by the id the
-          # state holds: a plan that replaces the URL (or names another) prints
-          # an id the state does not know yet (D5, Codex #1). Then the state's
-          # own id bare, the bucket's name, and any twelve digits standing
-          # alone, the account's number among them (in an ARN or ECR's host).
-          # Standing alone: a digest's hex may hold the same digits, untouched.
-          redact() {
-            URL_ID="$url_id" perl -pe '
-              s/[a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws/<url-id>.lambda-url.<region>.on.aws/gi;
-              s/(?<![0-9A-Za-z])\Q$ENV{URL_ID}\E(?![0-9A-Za-z])/<url-id>/g if length $ENV{URL_ID};
-              s/\Q$ENV{TF_STATE_BUCKET}\E/<state-bucket>/gi;
-              s/(?<![0-9A-Za-z])[0-9]{12}(?![0-9A-Za-z])/<account>/g;'
-          }
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           output() {  # name, file: a multi-line step output
             local eof
@@ -219,7 +210,7 @@ jobs:
             echo "::group::$d"
             vars=(); note=""
             if ! terraform -chdir="$d" init -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET" > "$RUNNER_TEMP/init-$d.txt" 2>&1; then
-              redact < "$RUNNER_TEMP/init-$d.txt"
+              URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/init-$d.txt"
               echo "::endgroup::"
               failed="$failed $d"
               echo "### \`$d\`: **not read**: \`terraform init\` failed (its log)" >> "$GITHUB_STEP_SUMMARY"
@@ -254,7 +245,7 @@ jobs:
             terraform -chdir="$d" plan -detailed-exitcode -lock=false -no-color "${vars[@]}" > "$RUNNER_TEMP/plan-$d.txt" 2>&1
             rc=$?
             set -e
-            redact < "$RUNNER_TEMP/plan-$d.txt" > "$RUNNER_TEMP/plan-$d.redacted.txt"
+            URL_ID="$url_id" bash scripts/redact_plan.sh < "$RUNNER_TEMP/plan-$d.txt" > "$RUNNER_TEMP/plan-$d.redacted.txt"
             # The log gets the redacted plan too: its masks know only the ids
             # read before the plan, not a replacement URL's.
             cat "$RUNNER_TEMP/plan-$d.redacted.txt"
@@ -269,7 +260,7 @@ jobs:
               *) verdict="**not read**: the plan failed ($rc)"; failed="$failed $d" ;;
             esac
             # The summary is not masked as the log is: the number, the name and
-            # every function URL are taken out by redact, above.
+            # every function URL are taken out by scripts/redact_plan.sh, above.
             {
               echo "### \`$d\`: $verdict"
               [ -z "$note" ] || { echo; echo "$note"; }

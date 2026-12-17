@@ -415,8 +415,14 @@ jobs:
             > "$RUNNER_TEMP/compare.txt" 2>&1
           compare_rc=$?
           set -e
-          cat "$RUNNER_TEMP/probe-live.txt"
-          cat "$RUNNER_TEMP/compare.txt"
+          # The log gets both through scripts/redact_plan.sh, as the rows below
+          # do: its masks know the state's URL, not one the probe was answered
+          # by or named. Should the redactor refuse, that text is not printed,
+          # and the probe's and the compare's exit codes still decide the step.
+          URL_ID="$url_id" bash aws/scripts/redact_plan.sh < "$RUNNER_TEMP/probe-live.txt" \
+            || echo "the live probe's output is not printed: scripts/redact_plan.sh refused it" >&2
+          URL_ID="$url_id" bash aws/scripts/redact_plan.sh < "$RUNNER_TEMP/compare.txt" \
+            || echo "the compare's output is not printed: scripts/redact_plan.sh refused it" >&2
           live="$RUNNER_TEMP/probe-live.txt"
           {
             echo "| Probe, function URL, auth on | $(tail -n 1 "$live" | row) |"

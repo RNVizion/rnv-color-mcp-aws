@@ -188,7 +188,7 @@ Open the newest run of `deploy.yml` on `main`. Its summary is a table:
 | Auth, a read token | `PASS: N tools, convert_color among them, save_palette not` |
 | Auth, a token for another audience | `PASS: 401` |
 | tools/list, URL (read write token) and image | `the same (N tools)` |
-| Second plan | `No changes. Your infrastructure matches the configuration.` |
+| Second plan | Terraform's last line: `and found no differences, so no changes are needed.` |
 
 With auth on, the probe's eleven are D5's four cases above, then today's probe with the `read write` token: the metadata's 200 stands where auth off has its 404. Every one of the four fails against a server with auth off, so the probe cannot pass if auth is off. Where a server's answer quotes a token, the probe prints `<token>` in its place.
 

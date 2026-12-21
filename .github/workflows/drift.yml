@@ -361,7 +361,19 @@ jobs:
         run: |
           set -euo pipefail
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          uri=$(aws lambda get-function --function-name "$FUNCTION_NAME" --query 'Code.ResolvedImageUri' --output text)
+          # Lambda's error text to a file, printed through the redactor; the
+          # step fails on get-function's own exit code.
+          set +e
+          uri=$(aws lambda get-function --function-name "$FUNCTION_NAME" --query 'Code.ResolvedImageUri' --output text \
+                2>"$RUNNER_TEMP/lambda.err")
+          rc=$?
+          set -e
+          bash aws/scripts/redact_plan.sh < "$RUNNER_TEMP/lambda.err" >&2 \
+            || echo "Lambda's error text is not printed: scripts/redact_plan.sh refused it" >&2
+          if [ "$rc" -ne 0 ]; then
+            echo "### Scan findings: **not read**: Lambda refused (its log)" >> "$GITHUB_STEP_SUMMARY"
+            exit "$rc"
+          fi
           digest=${uri##*@}
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "the function's image is not named by a digest" >&2; exit 1; }
           f="$RUNNER_TEMP/findings.json"

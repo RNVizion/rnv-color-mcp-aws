@@ -274,7 +274,13 @@ jobs:
           else
             bash aws/scripts/redact_plan.sh < "$RUNNER_TEMP/ecr.err" >&2; exit 1
           fi
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "ECR gave no digest for $TAG: $digest" >&2; exit 1; }
+          # ECR's answer is printed through scripts/redact_plan.sh alone, its
+          # first 500 bytes, as it may name anything.
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "ECR gave no digest for $TAG; its answer, redacted:" >&2
+            head -c 500 <<<"$digest" | sed '$a\' | bash aws/scripts/redact_plan.sh >&2 \
+              || echo "ECR's answer is not printed: scripts/redact_plan.sh refused it" >&2
+            exit 1; }
           echo "DIGEST=$digest" >> "$GITHUB_ENV"
           echo "$TAG is $digest, $how"
           echo "| Digest deployed | \`$digest\` ($how) |" >> "$RUNNER_TEMP/rows.md"

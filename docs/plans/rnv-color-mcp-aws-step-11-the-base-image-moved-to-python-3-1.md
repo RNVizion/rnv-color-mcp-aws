@@ -143,9 +143,9 @@ On the pull request: `image` green, and `pr / plan`'s stack planned against the 
 ## Approval
 
 ```
-Name:
-Date:
-Changed:
+Name: Christian Smith
+Date: 12/20/2026
+Changed: None
 ```
 
 ```rnv-sheet

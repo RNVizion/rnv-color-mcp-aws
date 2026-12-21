@@ -56,6 +56,13 @@ jobs:
       - name: Test the redactor
         run: bash aws/scripts/test_redact_plan.sh
 
+      # Made-up text alone, no AWS: each of the four an issue body must not
+      # name refused, the near-misses let through, an empty bucket name
+      # refused; and no workflow writing a body the check did not pass, or
+      # leaving an AWS CLI call's error text to the log.
+      - name: Test the issue-body check
+        run: bash aws/scripts/test_check_issue_body.sh
+
       # Session 5's D3: app/PIN is read by scripts/read_pin.sh alone, here as in
       # deploy.yml and image_tag.sh, so a line plan or deploy would refuse is
       # refused here first.

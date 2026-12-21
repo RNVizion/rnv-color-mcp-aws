@@ -343,7 +343,13 @@ jobs:
             tag=$(bash scripts/image_tag.sh .)
             if digest=$(aws ecr describe-images --repository-name "$REPOSITORY_NAME" --image-ids "imageTag=$tag" \
                   --query 'imageDetails[0].imageDigest' --output text 2>"$RUNNER_TEMP/ecr.err"); then
-              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "ECR gave no digest for $tag: $digest" >&2; return 1; }
+              # ECR's answer is printed through scripts/redact_plan.sh alone,
+              # its first 500 bytes, as it may name anything.
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+                echo "ECR gave no digest for $tag; its answer, redacted:" >&2
+                head -c 500 <<<"$digest" | sed '$a\' | URL_ID="$url_id" bash scripts/redact_plan.sh >&2 \
+                  || echo "ECR's answer is not printed: scripts/redact_plan.sh refused it" >&2
+                return 1; }
               image=$digest
               image_note="Planned against **this commit's image**, \`$tag\`, which ECR holds: \`$digest\`."
             elif grep -q ImageNotFoundException "$RUNNER_TEMP/ecr.err"; then

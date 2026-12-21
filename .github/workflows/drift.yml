@@ -87,13 +87,16 @@ jobs:
       # deploy.yml gives it. The stack's input is sensitive, so no plan prints it.
       TF_VAR_auth_public_key: ${{ secrets.RNV_AUTH_PUBLIC_KEY }}
     # Per configuration: "found" (exit 2), "clear" (exit 0), or empty where its
-    # plan could not be read. The body is the issue's, with no account number,
-    # bucket name or function URL in it.
+    # plan could not be read. The body is the issue's, as
+    # scripts/check_issue_body.sh passed it; where it refused it, there is no
+    # body and <dir>_withheld is true.
     outputs:
       bootstrap: ${{ steps.plan.outputs.bootstrap }}
       bootstrap_body: ${{ steps.plan.outputs.bootstrap_body }}
+      bootstrap_withheld: ${{ steps.plan.outputs.bootstrap_withheld }}
       stack: ${{ steps.plan.outputs.stack }}
       stack_body: ${{ steps.plan.outputs.stack_body }}
+      stack_withheld: ${{ steps.plan.outputs.stack_withheld }}
     steps:
       - name: Keep the account's number and the bucket's name out of the log
         run: |
@@ -172,10 +175,18 @@ jobs:
           # account's number. URL_ID is the state's id once it is read.
           url_id=""
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          output() {  # name, file: a multi-line step output
-            local eof
-            eof="EOF_$(openssl rand -hex 16)"
-            { echo "$1<<$eof"; head -c 60000 "$2"; echo; echo "$eof"; } >> "$GITHUB_OUTPUT"
+          # The body becomes a job output only once scripts/check_issue_body.sh
+          # has passed it; one it refuses is not written, and <dir>_withheld
+          # says so to the issues job.
+          body_output() {  # dir, file
+            local eof checked
+            if checked=$(head -c 60000 "$2" | bash scripts/check_issue_body.sh); then
+              eof="EOF_$(openssl rand -hex 16)"
+              { echo "${1}_body<<$eof"; printf '%s\n' "$checked"; echo "$eof"; } >> "$GITHUB_OUTPUT"
+            else
+              echo "$1: its issue body is withheld: scripts/check_issue_body.sh refused it" >&2
+              echo "${1}_withheld=true" >> "$GITHUB_OUTPUT"
+            fi
           }
           # The issue's body: what the plan names, never its values. Resource
           # addresses and attribute names carry no account, bucket or URL.
@@ -259,7 +270,7 @@ jobs:
               2) verdict="**drift**: an issue \`drift: $d\` is kept open"
                  echo "$d=found" >> "$GITHUB_OUTPUT"
                  body "$d" "$RUNNER_TEMP/plan-$d.redacted.txt" > "$RUNNER_TEMP/body-$d.md"
-                 output "${d}_body" "$RUNNER_TEMP/body-$d.md" ;;
+                 body_output "$d" "$RUNNER_TEMP/body-$d.md" ;;
               *) verdict="**not read**: the plan failed ($rc)"; failed="$failed $d" ;;
             esac
             # The summary is not masked as the log is: the number, the name and
@@ -302,6 +313,7 @@ jobs:
     outputs:
       state: ${{ steps.read.outputs.state }}
       body: ${{ steps.read.outputs.body }}
+      withheld: ${{ steps.read.outputs.withheld }}
     steps:
       - name: Keep the account's number out of the log
         run: |
@@ -342,8 +354,9 @@ jobs:
       - name: Read the scan findings of the digest the function runs
         id: read
         env:
-          # For scripts/redact_plan.sh alone, which takes the bucket's name out
-          # of ECR's error text and refuses to print it without one.
+          # For scripts/redact_plan.sh, which takes the bucket's name out of
+          # AWS's error text, and scripts/check_issue_body.sh, which checks the
+          # body for it; each refuses without one.
           TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
         run: |
           set -euo pipefail
@@ -416,15 +429,22 @@ jobs:
             fi
             echo "Findings are as of ECR's scan on push; the run reads them and starts no scan. They clear when the function runs an image with none: a bump of \`app/PIN\` or of the base, by a pull request (the README's *How to move the pin*). [This run]($run_url)."
           } > "$RUNNER_TEMP/body.md"
-          eof="EOF_$(openssl rand -hex 16)"
-          { echo "body<<$eof"; head -c 60000 "$RUNNER_TEMP/body.md"; echo; echo "$eof"; } >> "$GITHUB_OUTPUT"
+          # A job output only once scripts/check_issue_body.sh has passed it.
+          if checked=$(head -c 60000 "$RUNNER_TEMP/body.md" | bash aws/scripts/check_issue_body.sh); then
+            eof="EOF_$(openssl rand -hex 16)"
+            { echo "body<<$eof"; printf '%s\n' "$checked"; echo "$eof"; } >> "$GITHUB_OUTPUT"
+          else
+            echo "its issue body is withheld: scripts/check_issue_body.sh refused it" >&2
+            echo "withheld=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Remove the token
         if: always()
         run: rm -f "$RUNNER_TEMP/aws-web-identity-token"
 
   # D1: no AWS and no id-token. Runs on any ref; off main it writes its summary
-  # alone, and issues is skipped.
+  # alone, and issues is skipped. Its three readers hold the state bucket's
+  # name, a name and not a credential, for scripts/check_issue_body.sh alone.
   currency:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -436,10 +456,13 @@ jobs:
     outputs:
       pin: ${{ steps.pin.outputs.state }}
       pin_body: ${{ steps.pin.outputs.body }}
+      pin_withheld: ${{ steps.pin.outputs.withheld }}
       base: ${{ steps.base.outputs.state }}
       base_body: ${{ steps.base.outputs.body }}
+      base_withheld: ${{ steps.base.outputs.withheld }}
       fuse: ${{ steps.fuse.outputs.state }}
       fuse_body: ${{ steps.fuse.outputs.body }}
+      fuse_withheld: ${{ steps.fuse.outputs.withheld }}
     steps:
       - name: Off main, a dry run
         if: github.ref != 'refs/heads/main'
@@ -468,6 +491,9 @@ jobs:
       # commit this run is on: on a branch, that branch's app/PIN.
       - name: The pin against rnv-color-mcp's main
         id: pin
+        env:
+          # For scripts/check_issue_body.sh alone: a name, not a credential.
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
         run: |
           set -euo pipefail
           pin=$(bash aws/scripts/read_pin.sh aws/app/PIN)
@@ -504,8 +530,14 @@ jobs:
               fi
               echo "To clear it: move the pin by a pull request, as the README's *How to move the pin* says. The next run closes this issue."
             } > "$RUNNER_TEMP/body.md"
-            eof="EOF_$(openssl rand -hex 16)"
-            { echo "body<<$eof"; head -c 60000 "$RUNNER_TEMP/body.md"; echo; echo "$eof"; } >> "$GITHUB_OUTPUT"
+            # A job output only once scripts/check_issue_body.sh has passed it.
+            if checked=$(head -c 60000 "$RUNNER_TEMP/body.md" | bash aws/scripts/check_issue_body.sh); then
+              eof="EOF_$(openssl rand -hex 16)"
+              { echo "body<<$eof"; printf '%s\n' "$checked"; echo "$eof"; } >> "$GITHUB_OUTPUT"
+            else
+              echo "its issue body is withheld: scripts/check_issue_body.sh refused it" >&2
+              echo "withheld=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
           {
             echo "### Pin: $line"
@@ -521,6 +553,9 @@ jobs:
       # against its pull limit.
       - name: The base's digest against its tag's index today
         id: base
+        env:
+          # For scripts/check_issue_body.sh alone: a name, not a credential.
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
         run: |
           set -euo pipefail
           from=$(grep -m1 -E '^FROM[[:space:]]' aws/app/Dockerfile | awk '{print $2}')
@@ -556,8 +591,14 @@ jobs:
               echo
               echo "To clear it: read the tag's new index digest by hand (\`docker buildx imagetools inspect $name\`, or Docker Hub's page for the tag), not from this run, and move \`app/Dockerfile\`'s \`FROM\` and \`PROBE_RUNNER\` to it by a pull request. The next run closes this issue."
             } > "$RUNNER_TEMP/body.md"
-            eof="EOF_$(openssl rand -hex 16)"
-            { echo "body<<$eof"; cat "$RUNNER_TEMP/body.md"; echo "$eof"; } >> "$GITHUB_OUTPUT"
+            # A job output only once scripts/check_issue_body.sh has passed it.
+            if checked=$(head -c 60000 "$RUNNER_TEMP/body.md" | bash aws/scripts/check_issue_body.sh); then
+              eof="EOF_$(openssl rand -hex 16)"
+              { echo "body<<$eof"; printf '%s\n' "$checked"; echo "$eof"; } >> "$GITHUB_OUTPUT"
+            else
+              echo "its issue body is withheld: scripts/check_issue_body.sh refused it" >&2
+              echo "withheld=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
           { echo "### Base: $line"; echo; } >> "$GITHUB_STEP_SUMMARY"
 
@@ -565,6 +606,9 @@ jobs:
       # schedule this is.
       - name: The fuse
         id: fuse
+        env:
+          # For scripts/check_issue_body.sh alone: a name, not a credential.
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
         run: |
           set -euo pipefail
           last=$(git -C aws log -1 --format=%ct origin/main)
@@ -583,14 +627,24 @@ jobs:
               echo
               echo "To clear it: land a commit on \`main\` by a pull request before then. If the schedule was disabled, enable it again on the workflow's page (Actions, drift, *Enable workflow*). The next run closes this issue."
             } > "$RUNNER_TEMP/body.md"
-            eof="EOF_$(openssl rand -hex 16)"
-            { echo "body<<$eof"; cat "$RUNNER_TEMP/body.md"; echo "$eof"; } >> "$GITHUB_OUTPUT"
+            # A job output only once scripts/check_issue_body.sh has passed it.
+            if checked=$(head -c 60000 "$RUNNER_TEMP/body.md" | bash aws/scripts/check_issue_body.sh); then
+              eof="EOF_$(openssl rand -hex 16)"
+              { echo "body<<$eof"; printf '%s\n' "$checked"; echo "$eof"; } >> "$GITHUB_OUTPUT"
+            else
+              echo "its issue body is withheld: scripts/check_issue_body.sh refused it" >&2
+              echo "withheld=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
           { echo "### Fuse: $line"; echo; } >> "$GITHUB_STEP_SUMMARY"
 
   # D2: the one job that writes issues, on main alone, after every reader. It
   # holds issues: write and nothing of AWS. A kind whose reader did not read it
   # (its state empty) is left as it is: never opened, updated or closed.
+  #
+  # Each body it is given has already passed scripts/check_issue_body.sh in
+  # the job that made it, so its env: below holds nothing the check refused. A
+  # body that job withheld comes as <kind>_withheld, with no body.
   #
   # It touches only issues github-actions[bot] opened: anyone may open an issue
   # in a public repository, under any title, and such an issue is never
@@ -611,16 +665,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DRIFT_BOOTSTRAP: ${{ needs.drift.outputs.bootstrap }}
           DRIFT_BOOTSTRAP_BODY: ${{ needs.drift.outputs.bootstrap_body }}
+          DRIFT_BOOTSTRAP_WITHHELD: ${{ needs.drift.outputs.bootstrap_withheld }}
           DRIFT_STACK: ${{ needs.drift.outputs.stack }}
           DRIFT_STACK_BODY: ${{ needs.drift.outputs.stack_body }}
+          DRIFT_STACK_WITHHELD: ${{ needs.drift.outputs.stack_withheld }}
           FINDINGS: ${{ needs.findings.outputs.state }}
           FINDINGS_BODY: ${{ needs.findings.outputs.body }}
+          FINDINGS_WITHHELD: ${{ needs.findings.outputs.withheld }}
           PIN: ${{ needs.currency.outputs.pin }}
           PIN_BODY: ${{ needs.currency.outputs.pin_body }}
+          PIN_WITHHELD: ${{ needs.currency.outputs.pin_withheld }}
           BASE: ${{ needs.currency.outputs.base }}
           BASE_BODY: ${{ needs.currency.outputs.base_body }}
+          BASE_WITHHELD: ${{ needs.currency.outputs.base_withheld }}
           FUSE: ${{ needs.currency.outputs.fuse }}
           FUSE_BODY: ${{ needs.currency.outputs.fuse_body }}
+          FUSE_WITHHELD: ${{ needs.currency.outputs.fuse_withheld }}
           # For the last check alone (D5, Codex #2): a name, not a credential.
           # GitHub masks it in this job's log.
           TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
@@ -650,13 +710,14 @@ jobs:
           gh api "$api?state=open&per_page=100" --paginate \
             | jq -s '[.[][] | select(.pull_request == null and .user.login == "github-actions[bot]")]' > "$RUNNER_TEMP/open.json"
           rows=""
-          # warn TITLE STATE BODY
+          # warn TITLE STATE BODY WITHHELD: WITHHELD is true where the job that
+          # made the body refused it.
           warn() {
-            local title=$1 state=$2 text=$3 number body withheld=""
+            local title=$1 state=$2 text=$3 held=$4 number body withheld=""
             number=$(jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty' "$RUNNER_TEMP/open.json")
             case "$state" in
               found)
-                if leaks "$text"; then
+                if [ "$held" = true ] || leaks "$text"; then
                   withheld=", **its body withheld**"
                   if [ -z "$TF_STATE_BUCKET" ]; then
                     echo "$title: its body is withheld: TF_STATE_BUCKET is empty, so it could not be checked for the state bucket's name" >&2
@@ -688,12 +749,12 @@ jobs:
                 rows="$rows| \`$title\` | **not read**: left as it was${number:+ (#$number open)} |"$'\n' ;;
             esac
           }
-          warn "drift: bootstrap" "$DRIFT_BOOTSTRAP" "$DRIFT_BOOTSTRAP_BODY"
-          warn "drift: stack" "$DRIFT_STACK" "$DRIFT_STACK_BODY"
-          warn "pin behind" "$PIN" "$PIN_BODY"
-          warn "base behind" "$BASE" "$BASE_BODY"
-          warn "scan findings" "$FINDINGS" "$FINDINGS_BODY"
-          warn "fuse" "$FUSE" "$FUSE_BODY"
+          warn "drift: bootstrap" "$DRIFT_BOOTSTRAP" "$DRIFT_BOOTSTRAP_BODY" "$DRIFT_BOOTSTRAP_WITHHELD"
+          warn "drift: stack" "$DRIFT_STACK" "$DRIFT_STACK_BODY" "$DRIFT_STACK_WITHHELD"
+          warn "pin behind" "$PIN" "$PIN_BODY" "$PIN_WITHHELD"
+          warn "base behind" "$BASE" "$BASE_BODY" "$BASE_WITHHELD"
+          warn "scan findings" "$FINDINGS" "$FINDINGS_BODY" "$FINDINGS_WITHHELD"
+          warn "fuse" "$FUSE" "$FUSE_BODY" "$FUSE_WITHHELD"
           {
             echo "## The warnings"
             echo

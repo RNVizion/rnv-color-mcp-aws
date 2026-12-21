@@ -197,7 +197,7 @@ The check of this plan as kept (`check-rnv-color-mcp-aws-step-11-the-base-image-
 ### Approval
 
 ```
-Name:
-Date:
-Changed:
+Name: Christian Smith
+Date: 12/21/2026
+Changed: None
 ```

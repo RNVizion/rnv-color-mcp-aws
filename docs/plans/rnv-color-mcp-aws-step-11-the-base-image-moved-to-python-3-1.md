@@ -180,3 +180,24 @@ Changed: None
   ]
 }
 ```
+
+## Amendment A: the old digest searched for where the base is pinned, D4's why as it holds, the base's tag named plainly, and a second read of the digest
+
+**Status:** drafted 21 December 2026, for Chris's approval. **Not approved** until he approves it in the window; nothing in it is built before then.
+
+The check of this plan as kept (`check-rnv-color-mcp-aws-step-11-the-base-image-moved-to-pyth-a`, read at `rnv-color-mcp-aws@9467aaf`) found two things that do not hold. First, section 2 says the old digest is named in three places "and only there". Once kept under `docs/plans/`, this plan names both digests itself, so section 5's steps 1 and 3, which search the whole repository, would stop the agent on the plan's own text if its clone holds `docs/`. Second, D4's why says `drift.yml` could no longer say how old the base is. `drift.yml` never says that: its `base behind` only compares the digest pinned with the digest the tag names today. The check also found section 2's "the tag had not moved" ambiguous between the base's tag and the image's. And Chris asked for a second read of the digest by hand, by Docker itself, beside Y1's. This amendment changes what sections 2, 4 and 5 say, and what Y1 is ticked on. It adds no step, changes no step's text, and changes nothing the agent writes: the same three lines move to the same digest, and the tag is still `b07f75bc4262-e0177f87cc43`.
+
+| # | Decision | Recommended | Why | Chris |
+|---|---|---|---|---|
+| A1 | **The old digest is named in three places in `app`, `.github` and `scripts`, and only there:** `app/Dockerfile` line 20, `.github/workflows/image.yml` line 37 and `.github/workflows/deploy.yml` line 62. Section 5's steps 1 and 3 search those three folders alone, not `docs/plans/`, where this plan names both digests. Step 1 stops where the old digest is named anywhere else in them; step 3 shows it named nowhere in them and the new one in those three lines alone | **Yes** | The check found the old digest in a fourth file, this plan, at `docs/plans/`. That is the plan's own text, not a place the base is pinned, and the agent's search should not stop on it | |
+| A2 | **D4's why reads:** one tag is one image. The tag is made from `app/Dockerfile`'s bytes, so an `apt-get upgrade` would build a different image under the same tag on another day. And `drift.yml`'s `base behind` compares only the digest pinned with the digest the tag names today, so with an upgrade it would go on reading as before, while no longer matching the packages in the image. D4 itself, no `apt-get upgrade`, stands | **Yes** | Its first half holds (`scripts/image_tag.sh`). Its second half said `drift.yml` tells the base's age, which it never does | |
+| A3 | **Section 2's line on issue #14 reads:** the base's tag, `python:3.13-slim`, had named the same index since it was read on 4 December, until the drift run after step 10's merge. The image's own tag moved on 17 December, with the pin | **Yes** | "The tag" could be read as either. The base's tag is meant | |
+| A4 | **A second read by hand in Y1:** beside Y1's command, Chris runs `docker buildx imagetools inspect python:3.13-slim` in PowerShell on this PC, where Docker is there, and reads its `Digest:` line. Y1 is ticked **Done** only when every digest printed, the tags API's and Docker's, is `sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534`. Where any differs, he stops and pastes what each printed to the Color MCP well's conversation. Where Docker is not on this PC, the tags API's read alone stands, as Y1 says | **Yes** | The check could not confirm that the tags API's `digest` is the multi-platform index. Docker reads the index from the registry itself, the way the README and `drift.yml` name for a read by hand. Two reads that agree leave nothing to trust from a run | |
+
+### Approval
+
+```
+Name:
+Date:
+Changed:
+```

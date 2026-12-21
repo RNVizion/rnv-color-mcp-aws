@@ -654,12 +654,28 @@ jobs:
     if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # contents: read to clone this repository, which is public, for
+    # scripts/check_issue_body.sh.
     permissions:
+      contents: read
       issues: write
     defaults:
       run:
         shell: bash
     steps:
+      # For scripts/check_issue_body.sh alone, before any body is read.
+      - name: Clone this repository at the commit run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init -q aws
+          git -C aws -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C aws checkout -q --detach FETCH_HEAD
+          git -C aws log -1 --format='this repository at %H'
+
       - name: Open, update or close one issue per kind
         env:
           GH_TOKEN: ${{ github.token }}
@@ -688,36 +704,31 @@ jobs:
           set -euo pipefail
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           api="repos/$GITHUB_REPOSITORY/issues"
-          # The last check before anything is published (D5, Codex #2): a body
-          # naming a function URL, an ARN, twelve digits standing alone (the
-          # account's number among them) or the state bucket's name is withheld
-          # whole, and the issue says so; the finding's kind is still opened or
-          # kept.
+          # The last check before anything is published (D5, Codex #2), by
+          # scripts/check_issue_body.sh, the same check each body passed where
+          # it was made: a body naming a function URL, an ARN, twelve digits
+          # standing alone (the account's number among them) or the state
+          # bucket's name is withheld whole, and the issue says so; the
+          # finding's kind is still opened or kept.
           #
-          # With TF_STATE_BUCKET empty no body can be checked for the bucket's
-          # name, so every body is taken to leak, and is withheld.
+          # With TF_STATE_BUCKET empty the check refuses every body, as no body
+          # can be checked for the bucket's name, so every body is withheld.
           if [ -z "$TF_STATE_BUCKET" ]; then
             echo "TF_STATE_BUCKET is empty in this job, so no issue body can be checked for the state bucket's name: every body found is withheld" >&2
           fi
-          leaks() {  # text: true when it names any of them
-            [ -n "$TF_STATE_BUCKET" ] || return 0
-            # This run's own link is taken out first: its id may reach twelve digits.
-            set -- "${1//"$run_url"/<run>}"
-            grep -qiE '[a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws|arn:aws[a-z-]*:|(^|[^0-9A-Za-z])[0-9]{12}([^0-9A-Za-z]|$)' <<<"$1" && return 0
-            grep -qiF -- "$TF_STATE_BUCKET" <<<"$1" && return 0
-            return 1
-          }
           gh api "$api?state=open&per_page=100" --paginate \
             | jq -s '[.[][] | select(.pull_request == null and .user.login == "github-actions[bot]")]' > "$RUNNER_TEMP/open.json"
           rows=""
           # warn TITLE STATE BODY WITHHELD: WITHHELD is true where the job that
           # made the body refused it.
           warn() {
-            local title=$1 state=$2 text=$3 held=$4 number body withheld=""
+            local title=$1 state=$2 text=$3 held=$4 number body checked withheld=""
             number=$(jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty' "$RUNNER_TEMP/open.json")
             case "$state" in
               found)
-                if [ "$held" = true ] || leaks "$text"; then
+                if [ "$held" != true ] && checked=$(printf '%s\n' "$text" | bash aws/scripts/check_issue_body.sh); then
+                  text=$checked
+                else
                   withheld=", **its body withheld**"
                   if [ -z "$TF_STATE_BUCKET" ]; then
                     echo "$title: its body is withheld: TF_STATE_BUCKET is empty, so it could not be checked for the state bucket's name" >&2

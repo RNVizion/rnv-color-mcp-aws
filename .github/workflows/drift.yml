@@ -388,7 +388,11 @@ jobs:
           case "$status" in
             COMPLETE|ACTIVE) ;;
             *)
-              echo "the scan of $digest is $status: $(jq -r '.imageScanStatus.description // ""' "$f")" >&2
+              # The description is ECR's free text, so the log gets this line
+              # through scripts/redact_plan.sh alone.
+              echo "the scan of $digest is $status: $(jq -r '.imageScanStatus.description // ""' "$f")" \
+                | bash aws/scripts/redact_plan.sh >&2 \
+                || echo "the scan of $digest is not complete; ECR's description is not printed: scripts/redact_plan.sh refused it" >&2
               echo "### Scan findings: **not read**: the scan of \`$digest\` is \`$status\`" >> "$GITHUB_STEP_SUMMARY"
               exit 1 ;;
           esac

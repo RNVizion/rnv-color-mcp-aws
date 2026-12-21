@@ -2,8 +2,9 @@
 # Tests scripts/check_issue_body.sh on made-up text alone: no AWS, and no real
 # function URL, account number, ARN or bucket name. Then checks the workflows:
 # none holds an issue-body check of its own, none writes a job output named
-# *body but what the script passed, and every AWS CLI call in them sends its
-# error text to a file.
+# *body but what the script passed, every AWS CLI call in them sends its
+# error text to a file, and ECR's scan status and time are checked against
+# their shapes before a summary or an issue body holds them.
 #
 #   bash scripts/test_check_issue_body.sh
 set -uo pipefail
@@ -223,9 +224,77 @@ check "AWS CLI check: error text sent to standard output is found" aws_raw "$tmp
 check "AWS CLI check: error text sent to /dev/null is found" aws_raw "$tmp/aws-null.yml" 1
 check "AWS CLI check: a call over two lines is found" aws_raw "$tmp/aws-joined.yml" 1
 
+# The shapes ECR's scan status and scan time must be of before the summary or
+# an issue body holds them, as they are written in drift.yml's jq (its string
+# escapes doubled).
+status_shape='\\A[A-Z_]{1,30}\\z'
+time_shape='\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})\\z'
+
+# ecr_shaped FILE: every read of ECR's imageScanStatus.status or
+# imageScanCompletedAt checks it against its shape, and puts "not of its
+# shape" in its place where it is not. Prints each offence and exits 1 if there
+# is one, 2 if FILE reads neither.
+ecr_shaped() {
+  joined "$1" | STATUS_SHAPE="$status_shape" TIME_SHAPE="$time_shape" perl -F'\t' -lane '
+    my ($n, $t) = ($F[0], join("\t", @F[1 .. $#F]));
+    # Each field: the word that marks a read of it, its path, the variable it
+    # is read into, the default when ECR gives none, and its shape.
+    for my $r (["imageScanStatus", "imageScanStatus.status", "status", "none", $ENV{STATUS_SHAPE}],
+               ["imageScanCompletedAt", "imageScanFindings.imageScanCompletedAt", "when", "unknown", $ENV{TIME_SHAPE}]) {
+      my ($field, $path, $var, $default, $shape) = @$r;
+      # imageScanStatus.description goes to the log through the redactor alone.
+      next unless $t =~ /\Q$field\E(?!\.description)/;
+      $found++;
+      push @bad, "line $n: $field is used without the check of its shape"
+        unless $t =~ /^\s*\Q$var\E=\$\(jq -r \x27\.\Q$path\E \/\/ "\Q$default\E" \| if \. == "\Q$default\E" or \(type == "string" and test\("\Q$shape\E"\)\) then \. else "not of its shape" end\x27 "\$f"\)\s*$/;
+    }
+    END { print for @bad; exit 1 if @bad; exit 2 unless $found; exit 0 }'
+}
+
+fixture ecr-good \
+  '          status=$(jq -r '"'"'.imageScanStatus.status // "none" | if . == "none" or (type == "string" and test("'"$status_shape"'")) then . else "not of its shape" end'"'"' "$f")' \
+  '          when=$(jq -r '"'"'.imageScanFindings.imageScanCompletedAt // "unknown" | if . == "unknown" or (type == "string" and test("'"$time_shape"'")) then . else "not of its shape" end'"'"' "$f")'
+fixture ecr-status-raw '          status=$(jq -r '"'"'.imageScanStatus.status // "none"'"'"' "$f")'
+fixture ecr-time-raw '          when=$(jq -r '"'"'.imageScanFindings.imageScanCompletedAt // "unknown"'"'"' "$f")'
+fixture ecr-status-loose \
+  '          status=$(jq -r '"'"'.imageScanStatus.status // "none" | if . == "none" or (type == "string" and test("[A-Z_]+")) then . else "not of its shape" end'"'"' "$f")'
+fixture ecr-time-again "$(sed -n 2p "$tmp/ecr-good.yml")" \
+  '          echo "scanned at $(jq -r .imageScanFindings.imageScanCompletedAt "$f")" >> "$GITHUB_STEP_SUMMARY"'
+check "ECR shape check: the checked status and time pass" ecr_shaped "$tmp/ecr-good.yml" 0
+check "ECR shape check: a status used as ECR gave it is found" ecr_shaped "$tmp/ecr-status-raw.yml" 1
+check "ECR shape check: a time used as ECR gave it is found" ecr_shaped "$tmp/ecr-time-raw.yml" 1
+check "ECR shape check: a status checked against another shape is found" ecr_shaped "$tmp/ecr-status-loose.yml" 1
+check "ECR shape check: a second, unchecked read of the time is found" ecr_shaped "$tmp/ecr-time-again.yml" 1
+
+# The two shapes themselves, on made-up values: each lets its own form through
+# and nothing else. Perl reads \A, \z and these classes as jq does.
+# of_shape NAME SHAPE WANT VALUE: VALUE matches SHAPE (WANT 0) or does not (1).
+of_shape() {
+  runs=$((runs + 1))
+  local rc
+  SHAPE="${2//\\\\/\\}" perl -e 'exit(($ARGV[0] =~ /$ENV{SHAPE}/) ? 0 : 1)' -- "$4"; rc=$?
+  if [ "$rc" -eq "$3" ]; then echo "ok   $1"; else echo "FAIL $1: exit $rc, wanted $3"; fails=$((fails + 1)); fi
+}
+of_shape "status shape: COMPLETE" "$status_shape" 0 COMPLETE
+of_shape "status shape: SCAN_ELIGIBILITY_EXPIRED" "$status_shape" 0 SCAN_ELIGIBILITY_EXPIRED
+of_shape "status shape: thirty capitals" "$status_shape" 0 "$(printf 'A%.0s' {1..30})"
+of_shape "status shape: thirty-one capitals refused" "$status_shape" 1 "$(printf 'A%.0s' {1..31})"
+of_shape "status shape: lower case refused" "$status_shape" 1 complete
+of_shape "status shape: a backtick refused" "$status_shape" 1 'FAILED`'
+of_shape "status shape: a second line refused" "$status_shape" 1 "$(printf 'FAILED\narn')"
+of_shape "status shape: an account number refused" "$status_shape" 1 "$account"
+of_shape "status shape: empty refused" "$status_shape" 1 ""
+of_shape "time shape: with an offset and fractions" "$time_shape" 0 "2026-12-20T20:24:02.123000-05:00"
+of_shape "time shape: in UTC, whole seconds" "$time_shape" 0 "2026-12-20T20:24:02Z"
+of_shape "time shape: seconds since the epoch refused" "$time_shape" 1 1766280242
+of_shape "time shape: no zone refused" "$time_shape" 1 "2026-12-20T20:24:02"
+of_shape "time shape: text after it refused" "$time_shape" 1 "2026-12-20T20:24:02Z [a link](https://example.com)"
+of_shape "time shape: a second line refused" "$time_shape" 1 "$(printf '2026-12-20T20:24:02Z\n%s' "$bucket")"
+
 # The real workflows. drift.yml makes every issue body; each workflow that
 # calls the AWS CLI sends its error text to a file.
 check "drift.yml writes no *body output but what scripts/check_issue_body.sh passed" bodies "$workflows/drift.yml" 0
+check "drift.yml checks ECR's scan status and time against their shapes before use" ecr_shaped "$workflows/drift.yml" 0
 for wf in "$workflows"/*.yml; do
   name=$(basename "$wf")
   [ "$name" = drift.yml ] && continue

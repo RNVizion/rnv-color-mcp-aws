@@ -384,7 +384,10 @@ jobs:
             echo "### Scan findings: **not read**: ECR refused (its log)" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          status=$(jq -r '.imageScanStatus.status // "none"' "$f")
+          # ECR's status and scan time reach the summary and the issue body only
+          # of their shape: capitals and underscores, at most 30; an ISO 8601
+          # timestamp. Anything else is put as "not of its shape".
+          status=$(jq -r '.imageScanStatus.status // "none" | if . == "none" or (type == "string" and test("\\A[A-Z_]{1,30}\\z")) then . else "not of its shape" end' "$f")
           case "$status" in
             COMPLETE|ACTIVE) ;;
             *)
@@ -396,7 +399,7 @@ jobs:
               echo "### Scan findings: **not read**: the scan of \`$digest\` is \`$status\`" >> "$GITHUB_STEP_SUMMARY"
               exit 1 ;;
           esac
-          when=$(jq -r '.imageScanFindings.imageScanCompletedAt // "unknown"' "$f")
+          when=$(jq -r '.imageScanFindings.imageScanCompletedAt // "unknown" | if . == "unknown" or (type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})\\z")) then . else "not of its shape" end' "$f")
           # Structured fields alone (D5, Codex #2): a severity is a word in
           # capitals and its count a number; anything else is not published.
           order='["CRITICAL","HIGH","MEDIUM","LOW","INFORMATIONAL","UNDEFINED"]'

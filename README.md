@@ -1,6 +1,6 @@
 # rnv-color-mcp-aws
 
-The second deployment of [rnv-color-mcp](https://github.com/RNVizion/rnv-color-mcp): the same server, built into a container image and run on AWS Lambda behind the AWS Lambda Web Adapter. The first deployment is the Hugging Face Space, which remains the public one. Nothing public names this deployment.
+The second deployment of [rnv-color-mcp](https://github.com/RNVizion/rnv-color-mcp): the same server, built into a container image and run on AWS Lambda behind the AWS Lambda Web Adapter. The first deployment is the Hugging Face Space, which remains the public one. This deployment's address is not published.
 
 This repository holds no server code. It builds `rnv-color-mcp` at the commit in [`app/PIN`](app/PIN) and never changes it. If the server needs a change to run this way, that change belongs to `rnv-color-mcp`'s owner and is not made here.
 
